@@ -1,0 +1,3242 @@
+local PRIVATE_HELPER = [==[
+if game.GameId ~= 0 and game.GameId ~= 5422546686 then return end
+local g = (getgenv and getgenv()) or _G
+g.__HLPrivateHelper = g.__HLPrivateHelper or g.__HLHelperSource or "standalone"
+if g.__HLPrivateHook then return end
+local TS = game:GetService("TeleportService")
+local td
+pcall(function() td = TS:GetLocalPlayerTeleportData() end)
+if not (type(td) == "table" and td.antiAFK) then return end
+g.__HLPrivateHook = true
+local arrived = os.clock()
+local function fromHelper()
+    if getcallingscript then
+        local ok, s = pcall(getcallingscript)
+        if ok and typeof(s) == "Instance" and s.Name == "AntiAFKClientHelper" then return true end
+    end
+    -- getcallingscript missing or unreliable (some mobile executors): block any game-made Teleport
+    -- in the first 60 s after arriving. The bounce is the only teleport the game makes that early
+    return os.clock() - arrived < 60 and not (checkcaller and checkcaller())
+end
+if hookmetamethod and getnamecallmethod then
+    local original
+    original = hookmetamethod(game, "__namecall", function(self, ...)
+        if getnamecallmethod() == "Teleport" and self == TS and fromHelper() then
+            g.__HLBounceBlocked = (g.__HLBounceBlocked or 0) + 1
+            return nil
+        end
+        return original(self, ...)
+    end)
+end
+local P = game:GetService("Players").LocalPlayer
+local function stop(h)
+    if h and h.Name == "AntiAFKClientHelper" and h:IsA("BaseScript") then
+        pcall(function() h.Enabled = false end)
+    end
+end
+local function watch(root)
+    for _, d in ipairs(root:GetDescendants()) do stop(d) end
+    root.DescendantAdded:Connect(stop)
+end
+task.spawn(function()
+    while not P do task.wait() P = game:GetService("Players").LocalPlayer end
+    local pg = P:WaitForChild("PlayerGui", 30)
+    if pg then watch(pg) end
+    local ps = P:FindFirstChild("PlayerScripts")
+    if ps then watch(ps) end
+end)
+]==]
+
+do
+    local g = (getgenv and getgenv()) or _G
+    g.__HLHelperSource = g.__HLHelperSource or "script"
+    local fn = loadstring and loadstring(PRIVATE_HELPER)
+    if fn then pcall(fn) end
+end
+
+if not game:IsLoaded() then game.Loaded:Wait() end
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local HttpService = game:GetService("HttpService")
+local TeleportService = game:GetService("TeleportService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local GuiService = game:GetService("GuiService")
+local UserInputService = game:GetService("UserInputService")
+local CoreGui = game:GetService("CoreGui")
+
+local LocalPlayer = Players.LocalPlayer
+while not LocalPlayer do
+    task.wait()
+    LocalPlayer = Players.LocalPlayer
+end
+
+local GENV = (getgenv and getgenv()) or _G
+local UNIVERSE_ID = 5422546686
+local MAIN_PLACE = 15696848933
+local MARKET_PLACE = 17561507982
+local WINTER_PLACE = 73796759119188 -- Christmas Realm ("Winter Realm", realm type Fantasy)
+if game.GameId ~= UNIVERSE_ID then
+    return warn("[HorseLife] Not in Horse Life, script stopped.")
+end
+
+-- Stop a previous copy running in this server (lets you re-execute after editing the config)
+if type(GENV.__HLHunter) == "table" and GENV.__HLHunter.Stop then
+    pcall(GENV.__HLHunter.Stop)
+end
+
+local Session = { Alive = true, Connections = {}, StartedAt = os.clock(), JobId = game.JobId }
+GENV.__HLHunter = Session
+
+-- Helpers live in one table: keeps the main chunk far below Luau's 200-locals limit
+local F = {}
+Session.F = F
+
+local function alive()
+    return Session.Alive
+end
+
+local function track(conn)
+    table.insert(Session.Connections, conn)
+    return conn
+end
+
+function Session.Stop()
+    Session.Alive = false
+    for _, c in ipairs(Session.Connections) do
+        pcall(function() c:Disconnect() end)
+    end
+    if Session.Gui then pcall(function() Session.Gui:Destroy() end) end
+end
+
+-- Config
+
+local DEFAULTS = {
+    HubName = "Horse Life",
+    SubTitle = "For kiki",
+    UIScale = 0.75,
+    AutoSkipTutorial = true,
+    StarterPath = "Strength",
+    AutoUnlockMarket = true,
+    AutoClaimMissions = true,
+    AutoFarmCoins = { Enabled = true, Target = 5000, FarmLasso = "WesternLasso", KeepCoins = 0 },
+    Lassos = { Rainbow = 10, Event = 3, BuyRainbow = true, BuySnowLasso = true, MasterOnNormal = false },
+    Event = { Enabled = true, StayInRealm = true, Story = true, Minigames = true, OpenPresents = true, ClaimTrack = true },
+    Hunt = {
+        Enabled = true,
+        Mutations = { "Solar", "Lunar", "Heavenly", "Void", "Astral", "Prismatic", "Aurora", "Bloodmoon" },
+        EventSpeciesOnly = false,
+        Mode = "Stay",
+        HopEveryMinutes = 6,
+        TameWhileRiding = true,
+    },
+    Accounts = {},
+    PrivateServer = true,
+    PrivateAfterTutorial = true,
+    PrivateAfterEventCatch = true,
+    Webhook = { Enabled = true, URL = "", Mention = "" },
+    ScriptURL = "",
+    ScriptFile = "HorseLifeHunter.lua",
+    CloseGameUI = true,
+    ShowStatusUI = true,
+    WhiteScreen = false,
+    FPS = 30,
+    AutoRejoin = true,
+    DryRun = false,
+}
+
+-- Lists (Mutations, Accounts) are taken whole: merging them index by index would add defaults back
+local function isList(t)
+    return type(t) == "table" and t[1] ~= nil
+end
+
+local function mergeDefaults(dst, src)
+    for k, v in pairs(src) do
+        if type(v) == "table" and not isList(v) and next(v) ~= nil then
+            if type(dst[k]) ~= "table" then dst[k] = {} end
+            mergeDefaults(dst[k], v)
+        elseif dst[k] == nil then
+            dst[k] = v
+        end
+    end
+    return dst
+end
+
+local Config = mergeDefaults(type(GENV.Configs) == "table" and GENV.Configs or {}, DEFAULTS)
+local FarmCfg = Config.AutoFarmCoins
+local LassoCfg = Config.Lassos
+local HuntCfg = Config.Hunt
+local EventCfg = Config.Event
+
+-- Wanted mutations, compared without case ("Bloodmoon" == "BloodMoon")
+local WANTED = {}
+for _, m in ipairs(type(HuntCfg.Mutations) == "table" and HuntCfg.Mutations or {}) do
+    WANTED[tostring(m):lower()] = true
+end
+local MUTATION_ROWS = { "Solar", "Lunar", "Heavenly", "Void", "Astral", "Prismatic", "Aurora", "Bloodmoon" }
+
+-- Executor compatibility
+
+local queueTeleport = queue_on_teleport or queueonteleport or (syn and syn.queue_on_teleport)
+local httpRequest = request or http_request or (syn and syn.request) or (http and http.request) or (fluxus and fluxus.request)
+local hasFiles = type(writefile) == "function" and type(readfile) == "function" and type(isfile) == "function"
+local setFps = setfpscap or set_fps_cap
+
+-- ZeroPoint VPS tabs (farm.zeropoint.to custom scripts): no screen, the game's own client scripts are
+-- off unless "Run the game's own client scripts" is on, the script restarts by itself after every
+-- teleport, and the last printed line / zp.status is the tab's status on the dashboard.
+local IS_ZEROPOINT = false
+do
+    local okE, name = pcall(function() return identifyexecutor() end)
+    IS_ZEROPOINT = okE and tostring(name):lower():find("zeropoint", 1, true) ~= nil
+end
+local ZP = (type(zp) == "table") and zp or nil
+
+-- ReplicatedStorage has two children called "Sonar": the game's module loader (a ModuleScript) and a
+-- Folder holding a spare copy. Roblox normally lists the ModuleScript first, but on ZeroPoint the Folder
+-- comes first, so ReplicatedStorage:WaitForChild("Sonar") - used by the game's own client too - gets the
+-- Folder and every require fails. Renaming the Folder here (only on this client) fixes the lookup.
+local function fixSonarName()
+    local renamed = 0
+    pcall(function()
+        for _, c in ipairs(ReplicatedStorage:GetChildren()) do
+            if c.Name == "Sonar" and not c:IsA("ModuleScript") then
+                c.Name = "SonarPackage"
+                renamed = renamed + 1
+            end
+        end
+    end)
+    return renamed
+end
+fixSonarName()
+
+if not queueTeleport then
+    warn("[HorseLife] this executor has no queue_on_teleport: put the script in autoexec, "
+        .. "otherwise it stops after the first server hop")
+end
+
+-- Shared status
+
+local Status = {
+    Mode = "Starting",
+    Task = "Starting",
+    Coins = 0,
+    Bells = 0,
+    Rainbow = 0,
+    Master = 0,
+    EventLassos = 0,
+    Caught = 0,
+    LastCatch = "Nothing yet",
+    Server = "Public",
+    ServerInfo = "",
+    Rows = {},
+    Progress = 0,
+}
+Session.Status = Status -- readable from the console: getgenv().__HLHunter.Status.Task
+
+for i, name in ipairs(MUTATION_ROWS) do
+    Status.Rows[i] = { name = name, state = WANTED[name:lower()] and "Watching" or "Off", good = false }
+end
+
+local function setTask(text)
+    text = tostring(text)
+    if ZP and text ~= Status.Task and type(ZP.status) == "function" then pcall(ZP.status, text) end
+    Status.Task = text
+end
+
+local function fmt(n)
+    n = math.floor(tonumber(n) or 0)
+    local s = tostring(math.abs(n))
+    local out = s:reverse():gsub("(%d%d%d)", "%1,"):reverse()
+    if out:sub(1, 1) == "," then out = out:sub(2) end
+    return (n < 0 and "-" or "") .. out
+end
+
+-- Status UI
+
+local function buildStatusUI()
+    local C = {
+        bg = Color3.fromRGB(12, 17, 27),
+        card = Color3.fromRGB(18, 25, 38),
+        stroke = Color3.fromRGB(33, 44, 62),
+        text = Color3.fromRGB(236, 241, 248),
+        muted = Color3.fromRGB(140, 151, 169),
+        green = Color3.fromRGB(110, 231, 160),
+        purple = Color3.fromRGB(183, 146, 255),
+        blue = Color3.fromRGB(64, 156, 255),
+        gold = Color3.fromRGB(250, 204, 21),
+        pill = Color3.fromRGB(26, 37, 54),
+        dot = Color3.fromRGB(52, 211, 153),
+        barA = Color3.fromRGB(244, 63, 94),
+        barB = Color3.fromRGB(236, 72, 153),
+    }
+
+    local function new(class, props, children)
+        local o = Instance.new(class)
+        for k, v in pairs(props or {}) do
+            if k ~= "Parent" then o[k] = v end
+        end
+        for _, c in ipairs(children or {}) do c.Parent = o end
+        if props and props.Parent then o.Parent = props.Parent end
+        return o
+    end
+    local function corner(r) return new("UICorner", { CornerRadius = UDim.new(0, r) }) end
+    local function stroke(col, th) return new("UIStroke", { Color = col, Thickness = th or 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }) end
+    local function label(props)
+        props.BackgroundTransparency = 1
+        props.TextXAlignment = props.TextXAlignment or Enum.TextXAlignment.Left
+        props.Font = props.Font or Enum.Font.GothamMedium
+        props.TextColor3 = props.TextColor3 or C.text
+        props.TextTruncate = Enum.TextTruncate.AtEnd
+        return new("TextLabel", props)
+    end
+
+    local W, H, HEADER = 520, 616, 92
+
+    local parent
+    local okHui, hui = pcall(function() return gethui and gethui() end)
+    if okHui and typeof(hui) == "Instance" then
+        parent = hui:IsA("LayerCollector") and hui.Parent or hui
+    end
+    parent = parent or CoreGui
+
+    local gui = new("ScreenGui", {
+        Name = "HLHunterStatus",
+        ResetOnSpawn = false,
+        IgnoreGuiInset = true,
+        ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+        DisplayOrder = 999,
+    })
+    if not pcall(function() gui.Parent = parent end) or gui.Parent == nil then
+        gui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+    end
+    Session.Gui = gui
+
+    local white = new("Frame", {
+        Name = "WhiteScreen", Size = UDim2.fromScale(1, 1), BackgroundColor3 = Color3.new(1, 1, 1),
+        BorderSizePixel = 0, Visible = Config.WhiteScreen == true, ZIndex = 0, Parent = gui,
+    })
+
+    local main = new("Frame", {
+        Name = "Main", AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+        Size = UDim2.fromOffset(W, H), BackgroundColor3 = C.bg, BorderSizePixel = 0, ClipsDescendants = true,
+        ZIndex = 2, Parent = gui,
+    }, { corner(16), stroke(C.stroke, 1) })
+    local scale = new("UIScale", { Parent = main })
+
+    local function rescale()
+        local cam = workspace.CurrentCamera
+        local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+        local want = math.clamp(tonumber(Config.UIScale) or 0.75, 0.3, 1.5)
+        scale.Scale = math.max(math.min((vp.Y - 30) / H, (vp.X - 20) / W, want), 0.3)
+    end
+    rescale()
+    track(workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(rescale))
+
+    -- Header
+    local header = new("Frame", { Size = UDim2.new(1, 0, 0, HEADER), BackgroundTransparency = 1, ZIndex = 3, Parent = main })
+    local titleWidth = W - 24 - (24 + 34 + 110 + 16)
+    label({ Position = UDim2.fromOffset(24, 22), Size = UDim2.fromOffset(titleWidth, 26), Text = Config.HubName,
+        Font = Enum.Font.GothamBold, TextSize = 22, ZIndex = 3, Parent = header })
+    label({ Position = UDim2.fromOffset(24, 50), Size = UDim2.fromOffset(titleWidth, 18), Text = tostring(Config.SubTitle),
+        TextColor3 = C.muted, TextSize = 13, ZIndex = 3, Parent = header })
+
+    local pill = new("TextLabel", {
+        Position = UDim2.fromOffset(W - 24 - 34 - 110, 30), Size = UDim2.fromOffset(110, 34), BackgroundColor3 = C.pill,
+        Text = Status.Mode, Font = Enum.Font.GothamMedium, TextSize = 15, TextColor3 = C.text, ZIndex = 3, Parent = header,
+    }, { corner(9) })
+    local minimize = new("TextButton", {
+        Position = UDim2.fromOffset(W - 24 - 26, 30), Size = UDim2.fromOffset(26, 34), BackgroundTransparency = 1,
+        Text = "-", Font = Enum.Font.GothamBold, TextSize = 26, TextColor3 = C.text, ZIndex = 3, AutoButtonColor = false,
+        Parent = header,
+    })
+    new("Frame", {
+        Position = UDim2.fromOffset(24, HEADER), Size = UDim2.new(1, -48, 0, 1), BackgroundColor3 = C.stroke,
+        BorderSizePixel = 0, ZIndex = 3, Parent = main,
+    })
+
+    -- Cards
+    local CARD_W = (W - 48 - 12) / 2
+    local function statCard(x, y, title, titleColor)
+        local f = new("Frame", {
+            Position = UDim2.fromOffset(x, y), Size = UDim2.fromOffset(CARD_W, 92), BackgroundColor3 = C.card, ZIndex = 3, Parent = main,
+        }, { corner(12), stroke(C.stroke, 1) })
+        label({ Position = UDim2.fromOffset(18, 14), Size = UDim2.new(1, -36, 0, 18), Text = title,
+            TextColor3 = titleColor or C.muted, TextSize = 14, ZIndex = 4, Parent = f })
+        local v = label({ Position = UDim2.fromOffset(18, 36), Size = UDim2.new(1, -36, 0, 32), Text = "-",
+            Font = Enum.Font.GothamBold, TextSize = 28, ZIndex = 4, Parent = f })
+        local s = label({ Position = UDim2.fromOffset(18, 68), Size = UDim2.new(1, -36, 0, 14), Text = "",
+            TextColor3 = C.muted, TextSize = 12, Font = Enum.Font.Gotham, ZIndex = 4, Parent = f })
+        return v, s
+    end
+    local c1v, c1s = statCard(24, 108, "Coins", C.green)
+    local c2v, c2s = statCard(24 + CARD_W + 12, 108, "Rainbow Lassos", C.purple)
+    local c3v, c3s = statCard(24, 212, "Mutations Caught", C.gold)
+    local c4v, c4s = statCard(24 + CARD_W + 12, 212, "Server", C.blue)
+
+    -- Collection card: the 8 mutations + progress rows
+    local listCard = new("Frame", {
+        Position = UDim2.fromOffset(24, 316), Size = UDim2.new(1, -48, 0, 200), BackgroundColor3 = C.card, ZIndex = 3, Parent = main,
+    }, { corner(12), stroke(C.stroke, 1) })
+    label({ Position = UDim2.fromOffset(18, 12), Size = UDim2.new(1, -36, 0, 20), Text = "Mutations", TextColor3 = C.muted,
+        TextSize = 15, ZIndex = 4, Parent = listCard })
+    local rows = {}
+    local colW = (W - 48 - 36 - 24) / 2
+    for i = 1, 12 do
+        local col = (i - 1) % 2
+        local row = math.floor((i - 1) / 2)
+        local x = 18 + col * (colW + 24)
+        local y = 42 + row * 25
+        local name = label({ Position = UDim2.fromOffset(x, y), Size = UDim2.fromOffset(colW - 90, 22), Text = "",
+            TextSize = 15, ZIndex = 4, Parent = listCard })
+        local state = label({ Position = UDim2.fromOffset(x + colW - 100, y), Size = UDim2.fromOffset(100, 22), Text = "",
+            TextSize = 14, TextColor3 = C.muted, TextXAlignment = Enum.TextXAlignment.Right, ZIndex = 4, Parent = listCard })
+        rows[i] = { name = name, state = state }
+    end
+
+    -- Current task card
+    local taskCard = new("Frame", {
+        Position = UDim2.fromOffset(24, 528), Size = UDim2.new(1, -48, 0, 68), BackgroundColor3 = C.card, ZIndex = 3, Parent = main,
+    }, { corner(12), stroke(C.stroke, 1) })
+    local dot = new("Frame", { Position = UDim2.fromOffset(18, 18), Size = UDim2.fromOffset(9, 9), BackgroundColor3 = C.dot,
+        ZIndex = 4, Parent = taskCard }, { corner(5) })
+    label({ Position = UDim2.fromOffset(36, 12), Size = UDim2.new(1, -54, 0, 20), Text = "Current Task", TextColor3 = C.muted,
+        TextSize = 15, ZIndex = 4, Parent = taskCard })
+    local taskText = label({ Position = UDim2.fromOffset(18, 38), Size = UDim2.new(1, -36, 0, 22), Text = "",
+        TextSize = 17, ZIndex = 4, Parent = taskCard })
+
+    -- Lasso progress bar along the bottom edge
+    local barBack = new("Frame", { Position = UDim2.new(0, 0, 1, -4), Size = UDim2.new(1, 0, 0, 4),
+        BackgroundColor3 = C.stroke, BorderSizePixel = 0, ZIndex = 5, Parent = main })
+    local bar = new("Frame", { Size = UDim2.fromScale(0, 1), BackgroundColor3 = C.barA, BorderSizePixel = 0, ZIndex = 6, Parent = barBack },
+        { new("UIGradient", { Color = ColorSequence.new(C.barA, C.barB) }) })
+
+    -- Minimize + drag (mouse and touch)
+    local collapsed = false
+    track(minimize.MouseButton1Click:Connect(function()
+        collapsed = not collapsed
+        main.Size = UDim2.fromOffset(W, collapsed and HEADER or H)
+        minimize.Text = collapsed and "+" or "-"
+    end))
+    local dragging, dragStart, startPos
+    track(header.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging, dragStart, startPos = true, input.Position, main.Position
+        end
+    end))
+    track(UserInputService.InputChanged:Connect(function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+            local d = input.Position - dragStart
+            main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+        end
+    end))
+    track(UserInputService.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = false
+        end
+    end))
+
+    -- Update loop (only reads plain data from Status)
+    local pulse = 0
+    while alive() and gui.Parent do
+        pill.Text = Status.Mode
+        white.Visible = Config.WhiteScreen == true
+        c1v.Text = fmt(Status.Coins)
+        local target = tonumber(FarmCfg.Target) or 0
+        local pct = target > 0 and math.min(Status.Coins / target * 100, 100) or 100
+        c1s.Text = string.format("Target %s  -  %.0f%%  -  Bells %s", fmt(target), pct, fmt(Status.Bells))
+        c2v.Text = string.format("%d / %d", Status.Rainbow, tonumber(LassoCfg.Rainbow) or 0)
+        c2s.Text = string.format("Master %d  -  Event %d  (want %d)", Status.Master, Status.EventLassos, tonumber(LassoCfg.Event) or 0)
+        c3v.Text = tostring(Status.Caught)
+        c3s.Text = Status.LastCatch
+        c4v.Text = Status.Server
+        c4s.Text = Status.ServerInfo
+        for i, row in ipairs(rows) do
+            local r = Status.Rows[i]
+            row.name.Text = r and r.name or ""
+            row.state.Text = r and r.state or ""
+            row.state.TextColor3 = (r and r.good) and C.green or C.muted
+        end
+        taskText.Text = Status.Task
+        bar.Size = UDim2.fromScale(math.clamp(Status.Progress, 0, 1), 1)
+        pulse = pulse + 1
+        dot.BackgroundTransparency = (pulse % 4 < 2) and 0 or 0.45
+        task.wait(0.5)
+    end
+end
+
+if Config.ShowStatusUI ~= false then
+    task.spawn(function()
+        local ok, err = pcall(buildStatusUI)
+        if not ok then warn("[HorseLife] status UI failed:", err) end
+    end)
+end
+
+-- Logging, persistent state, webhook
+
+local function log(...)
+    print("[HorseLife]", ...)
+end
+
+local STATE_PATH = "HorseLifeHunter_" .. tostring(LocalPlayer.UserId) .. ".json"
+local State = {}
+local function loadState()
+    if not hasFiles then
+        State = GENV.__HLHunterState or {}
+        return
+    end
+    local ok, data = pcall(function()
+        if isfile(STATE_PATH) then return HttpService:JSONDecode(readfile(STATE_PATH)) end
+    end)
+    State = (ok and type(data) == "table") and data or {}
+end
+local function saveState()
+    GENV.__HLHunterState = State
+    if hasFiles then pcall(writefile, STATE_PATH, HttpService:JSONEncode(State)) end
+end
+loadState()
+State.Caught = type(State.Caught) == "table" and State.Caught or {}
+State.Protected = type(State.Protected) == "table" and State.Protected or {}
+State.RecentServers = type(State.RecentServers) == "table" and State.RecentServers or {}
+State.Breeders = type(State.Breeders) == "table" and State.Breeders or {}
+State.FarmTamed = type(State.FarmTamed) == "table" and State.FarmTamed or {}
+
+local function webhook(title, description, color, fields)
+    local W = Config.Webhook
+    if not (type(W) == "table" and W.Enabled and type(W.URL) == "string" and W.URL:find("^https?://")) then return end
+    if not httpRequest then return end
+    local all = { { name = "Account", value = LocalPlayer.Name, inline = true } }
+    for _, f in ipairs(fields or {}) do table.insert(all, f) end
+    local body = {
+        username = Config.HubName,
+        embeds = { {
+            title = title,
+            description = description,
+            color = color or 0x409CFF,
+            fields = all,
+            footer = { text = Config.HubName .. " - Horse Life" },
+            timestamp = DateTime.now():ToIsoDate(),
+        } },
+    }
+    if type(W.Mention) == "string" and W.Mention ~= "" then body.content = W.Mention end
+    task.spawn(function()
+        pcall(httpRequest, {
+            Url = W.URL,
+            Method = "POST",
+            Headers = { ["Content-Type"] = "application/json" },
+            Body = HttpService:JSONEncode(body),
+        })
+    end)
+end
+
+-- Re-run after teleports, rejoin on disconnect, anti-AFK, performance
+
+if IS_ZEROPOINT then GENV.__HLNoQueuedCopy = true end
+if queueTeleport then
+    local clearQueue = clear_teleport_queue or clearteleportqueue or clearqueueonteleport
+    if clearQueue then pcall(clearQueue) end
+    local cfgJson = HttpService:JSONEncode(Config)
+    pcall(queueTeleport, ("local g0 = (getgenv and getgenv()) or _G g0.__HLHelperSource = g0.__HLHelperSource or \"queued\"\n"
+        .. "do local okq, hq = pcall(function() return game:GetService('Players').LocalPlayer.PlayerGui.ClientScripts.AntiAFKClientHelper end) "
+        .. "g0.__HLQueueInfo = 'started with game loaded=' .. tostring(game:IsLoaded()) .. ', game bounce script already there=' .. tostring(okq and hq ~= nil) end\n"
+        .. "local hf = loadstring(%q) if hf then pcall(hf) end\n"):format(PRIVATE_HELPER) .. ([[
+        if not game:IsLoaded() then game.Loaded:Wait() end
+        if g0.__HLNoQueuedCopy then return end -- ZeroPoint starts the script again by itself
+        -- a copy started from autoexec registers itself first; don't start a second one
+        task.wait(5)
+        local s = getgenv().__HLHunter
+        if type(s) == "table" and s.Alive and s.JobId == game.JobId then return end
+        getgenv().Configs = game:GetService("HttpService"):JSONDecode(%q)
+        local function load()
+            local cfg = getgenv().Configs
+            if type(cfg.ScriptURL) == "string" and cfg.ScriptURL:find("^https?://") then
+                return loadstring(game:HttpGet(cfg.ScriptURL))()
+            end
+            local file = cfg.ScriptFile or "HorseLifeHunter.lua"
+            if isfile and isfile(file) then return loadstring(readfile(file))() end
+            warn("[HorseLife] set ScriptURL or put " .. file .. " in the workspace folder to keep running after teleports")
+        end
+        local function run(attempt)
+            local ok, err = pcall(load)
+            if not ok and attempt < 3 then
+                warn("[HorseLife] start failed, trying again: " .. tostring(err))
+                task.delay(5, run, attempt + 1)
+            end
+        end
+        task.delay(240, function()
+            local cur = getgenv().__HLHunter
+            if not (type(cur) == "table" and cur.Started) then
+                warn("[HorseLife] did not finish starting in 4 minutes - rejoining")
+                pcall(function()
+                    game:GetService("TeleportService"):Teleport(game.PlaceId, game:GetService("Players").LocalPlayer)
+                end)
+            end
+        end)
+        task.spawn(run, 1)
+    ]]):format(cfgJson))
+end
+
+-- Auto rejoin. Connected before any game code runs (afterwards this thread may lack the capability)
+local RejoinHandler = nil
+if Config.AutoRejoin then
+    local rejoining = false
+    track(GuiService.ErrorMessageChanged:Connect(function(msg)
+        if not alive() or rejoining or msg == nil or msg == "" then return end
+        rejoining = true
+        task.delay(6, function()
+            if RejoinHandler then pcall(RejoinHandler) end
+            pcall(function() TeleportService:Teleport(MAIN_PLACE, LocalPlayer) end)
+        end)
+    end))
+end
+
+do
+    -- The game's AntiAFKClientHelper watches UserInputService and reports you AFK after 18 minutes,
+    -- which moves you out of the server. A VirtualInputManager mouse move reaches UserInputService
+    -- (VirtualUser does not); Roblox's own 20-minute idle kick is handled by LocalPlayer.Idled.
+    local okVIM, VIM = pcall(function() return game:GetService("VirtualInputManager") end)
+    task.spawn(function()
+        while alive() do
+            task.wait(240)
+            if okVIM and VIM then
+                pcall(function() VIM:SendMouseMoveEvent(math.random(20, 60), math.random(20, 60), game) end)
+            end
+        end
+    end)
+    local okVU, VirtualUser = pcall(function() return game:GetService("VirtualUser") end)
+    if okVU and VirtualUser then
+        track(LocalPlayer.Idled:Connect(function()
+            pcall(function()
+                VirtualUser:CaptureController()
+                VirtualUser:ClickButton2(Vector2.new())
+            end)
+        end))
+    end
+end
+
+if setFps and (tonumber(Config.FPS) or 0) > 0 and not IS_ZEROPOINT then pcall(setFps, tonumber(Config.FPS)) end
+if Config.WhiteScreen then pcall(function() RunService:Set3dRenderingEnabled(false) end) end
+
+if Config.CloseGameUI then
+    task.spawn(function()
+        local pg = LocalPlayer:WaitForChild("PlayerGui")
+        local function hide(g)
+            if g:IsA("ScreenGui") and g ~= Session.Gui and g.Name ~= "HLHunterStatus" then
+                pcall(function() g.Enabled = false end)
+            end
+        end
+        for _, g in ipairs(pg:GetChildren()) do hide(g) end
+        track(pg.ChildAdded:Connect(function(g) task.wait() hide(g) end))
+        while alive() do
+            for _, g in ipairs(pg:GetChildren()) do
+                if g:IsA("ScreenGui") and g.Enabled and g ~= Session.Gui then hide(g) end
+            end
+            task.wait(5)
+        end
+    end)
+end
+
+-- Game modules (from here on this thread runs game code; it never touches the status GUI)
+
+-- Startup prints: every step says what happened, so a console screenshot shows where it stops
+local function step(...)
+    print("[HorseLife] startup:", ...)
+end
+do
+    local okT, td = pcall(function() return TeleportService:GetLocalPlayerTeleportData() end)
+    if okT and type(td) == "table" and td.antiAFK then
+        step("arrived by the private move | bounce blocked:", tostring(GENV.__HLBounceBlocked or 0),
+            "| helper from:", tostring(GENV.__HLPrivateHelper), "| queued copy:", tostring(GENV.__HLQueueInfo or "did not run"))
+    end
+end
+do
+    local okE, name, ver = pcall(function() return identifyexecutor() end)
+    step("executor", okE and tostring(name) or "unknown", okE and tostring(ver or "") or "",
+        "| getgc", type(getgc) == "function", "| hookmetamethod", type(hookmetamethod) == "function",
+        "| files", hasFiles, "| queue_on_teleport", type(queue_on_teleport or queueonteleport) == "function")
+end
+
+-- Codex (and other mobile executors) run scripts at a high thread identity, and Roblox then refuses the
+-- game's modules: "Cannot require a non-RobloxScript module from a RobloxScript". This thread (and the
+-- tasks it starts) only does game work, so it runs at a LocalScript's identity (2). The status panel,
+-- anti-AFK and private-server helper were all started above on their own threads and keep theirs.
+do
+    local setId = setthreadidentity or set_thread_identity or setidentity or setthreadcontext
+        or (syn and syn.set_thread_identity)
+    local getId = getthreadidentity or get_thread_identity or getidentity or getthreadcontext
+        or (syn and syn.get_thread_identity)
+    local okB, before = pcall(function() return getId and getId() end)
+    -- ZeroPoint: its require refuses game modules at a changed identity, so leave it as it is
+    if setId and not GENV.__HLTestKeepIdentity and not IS_ZEROPOINT then pcall(setId, 2) end
+    local okA, after = pcall(function() return getId and getId() end)
+    step("thread identity", tostring(okB and before or "?"), "->", tostring(okA and after or "?"),
+        setId and "" or "(this executor cannot change it)")
+end
+
+-- Wait for the game's own client start-up. The server sets workspace.ModulesLoaded; the game's client
+-- (PlayerGui.ClientScripts.Client) then runs Sonar("ClientInit") and sets the player's ClientInitiated
+-- attribute, and CharacterEffects makes ReplicatedStorage.CharacterRenderBin. Using the game's modules
+-- earlier runs them before the player exists; they error and Roblox keeps the error.
+local BootedSonar = nil
+local BootInfo = "not tried"
+do
+    local t = os.clock()
+    while alive() and os.clock() - t < 120 and not workspace:GetAttribute("ModulesLoaded") do
+        setTask("Waiting for the game to finish loading")
+        task.wait(0.5)
+    end
+    -- On a ZeroPoint tab the game's own client scripts don't run unless "Run the game's own client
+    -- scripts" is on: nothing loads the game client, so start it the way the game's Client script does.
+    -- ZeroPoint tabs run at a low FPS: the game client takes much longer to start there
+    -- ZeroPoint: the game's own client (if it runs at all) already failed on the Sonar Folder before
+    -- this script started, so don't wait long for it
+    local waitClient = IS_ZEROPOINT and 20 or 60
+    local tc = os.clock()
+    while alive() and os.clock() - tc < waitClient and not LocalPlayer:GetAttribute("ClientInitiated") do
+        setTask("Waiting for the game client")
+        task.wait(0.5)
+    end
+    -- only where the game's client really isn't running (ZeroPoint, or no Client script at all):
+    -- starting it a second time next to the game's own copy would double every game system
+    local noGameClient = IS_ZEROPOINT
+    if not noGameClient then
+        local okC, cl = pcall(function() return LocalPlayer.PlayerGui.ClientScripts.Client end)
+        noGameClient = not (okC and cl)
+    end
+    if alive() and noGameClient and not LocalPlayer:GetAttribute("ClientInitiated") then
+        fixSonarName()
+        step("the game's own client scripts are not running here - starting the game client")
+        setTask("Starting the game client")
+        -- what the game's GuiLoader does: its GUIs go into PlayerGui (some client code waits for them)
+        pcall(function()
+            local pg = LocalPlayer:WaitForChild("PlayerGui", 30)
+            local sg = ReplicatedStorage:FindFirstChild("StarterGui")
+            if pg and sg then
+                for _, g in ipairs(sg:GetChildren()) do
+                    pcall(function()
+                        if g:IsA("ScreenGui") then g.ResetOnSpawn = false end
+                        g.Parent = pg
+                    end)
+                end
+            end
+            LocalPlayer:SetAttribute("StarterGuiLoaded", true)
+        end)
+        local okR, S
+        for attempt = 1, 5 do
+            okR, S = xpcall(function() return require(ReplicatedStorage:WaitForChild("Sonar")) end,
+                function(e) return tostring(e) .. " | " .. tostring(debug.traceback()):gsub("%s+", " "):sub(1, 300) end)
+            if okR and S then break end
+            step("loading the game's module loader failed (try " .. attempt .. "/5):", tostring(S))
+            task.wait(3)
+        end
+        if okR and S then
+            BootedSonar = S
+            local done, err = false, nil
+            if IS_ZEROPOINT then
+                -- ZeroPoint: the game's ClientInit starts dozens of systems; the ones that wait while
+                -- loading throw errors nothing catches, and ZeroPoint stops the tab for those. Load only
+                -- the loader; the player object and the modules this script uses come later.
+                -- The game's loading screen tells the server "client loaded" (ClientLoadedRemote) and the
+                -- server only then fills PlayerGui.Data. That screen doesn't run here: send it ourselves.
+                local okL, errL = pcall(function()
+                    local Constants = S("Constants")
+                    S("RemoteUtils").GetRemoteEvent("ClientLoadedRemote"):FireServer()
+                    Constants.ClientLoaded = true
+                    Constants.HadIntro = true
+                end)
+                step("told the server the client loaded:", okL and "ok" or tostring(errL))
+                if not okL then err = "ClientLoadedRemote: " .. tostring(errL) end
+                done = true
+            else
+                task.spawn(function()
+                    local ok, e = pcall(function()
+                        S("Constants")
+                        S("ClientInit")
+                    end)
+                    if not ok then err = tostring(e) end
+                    done = true
+                end)
+            end
+            local tb = os.clock()
+            while alive() and not done and os.clock() - tb < 60 do task.wait(0.5) end
+            pcall(function() LocalPlayer:SetAttribute("ClientInitiated", true) end)
+            BootInfo = IS_ZEROPOINT and (err and err:sub(1, 90) or "loader+loaded") or (err and ("ClientInit error: " .. err:sub(1, 90)) or (done and "ok" or "still starting"))
+            step(string.format("game client started after %.0fs%s", os.clock() - tb,
+                err and (" (error: " .. err:sub(1, 120) .. ")") or (done and "" or " (still starting)")))
+        else
+            GENV.__HLNeedClientScripts = true
+            -- which step of the game's loader breaks: modules with no requires, then ones that
+            -- require their neighbours through script.Parent
+            local probe = {}
+            local son = ReplicatedStorage:FindFirstChild("Sonar")
+            probe[#probe + 1] = "Sonar=" .. (son and son.ClassName or "missing")
+            for _, pair in ipairs({ { "ReplicationUtils", "RU" }, { "ModuleScriptUtils", "MSU" }, { "ModuleScriptLoader", "MSL" } }) do
+                local m = son and son:FindFirstChild(pair[1])
+                local okP, e = pcall(function() return require(m) end)
+                probe[#probe + 1] = pair[2] .. "=" .. (m and (okP and "ok" or tostring(e):sub(1, 30)) or "missing")
+            end
+            BootInfo = table.concat(probe, " ")
+            step("could not load the game's module loader:", tostring(S))
+        end
+    end
+    local tr = os.clock()
+    while alive() and os.clock() - tr < 30 and not ReplicatedStorage:FindFirstChild("CharacterRenderBin") do
+        task.wait(0.5)
+    end
+    -- ZeroPoint shows only the last line: put everything on it
+    local okG, nGui = pcall(function() return #LocalPlayer.PlayerGui:GetChildren() end)
+    step(string.format("loaded %.0fs | Modules=%s Client=%s Gui=%s(%s) Render=%s | boot: %s",
+        os.clock() - t, tostring(workspace:GetAttribute("ModulesLoaded")),
+        tostring(LocalPlayer:GetAttribute("ClientInitiated")),
+        tostring(LocalPlayer:GetAttribute("StarterGuiLoaded")), tostring(okG and nGui or "?"),
+        tostring(ReplicatedStorage:FindFirstChild("CharacterRenderBin") ~= nil), BootInfo))
+    local settle = os.clock()
+    while alive() and os.clock() - settle < 8 do task.wait(0.5) end
+end
+if not alive() then return end
+
+-- The game's modules. Best: the game's own module loader, found in memory, which hands back the very
+-- modules the game is using. Some executors' require (Delta, Codex, ...) gives a fresh copy of a
+-- module instead: that copy has no player in it ("attempt to index nil with 'GetClient'").
+local function playerClient(loader)
+    local okP, pwMod = pcall(loader, "PlayerWrapper")
+    if not (okP and type(pwMod) == "table" and type(pwMod.GetClient) == "function") then
+        return nil, "PlayerWrapper: " .. tostring(okP and ("got " .. type(pwMod)) or pwMod)
+    end
+    local result, err, done = nil, nil, false
+    task.spawn(function()
+        local okC, c = pcall(pwMod.GetClient)
+        if okC then result = c else err = c end
+        done = true
+    end)
+    local t = os.clock()
+    while not done and os.clock() - t < 5 do task.wait(0.1) end
+    if result and result.PlayerData then return result end
+    return nil, "GetClient: " .. (done and tostring(err or "no player data yet") or "no answer in 5 s")
+end
+
+local Sonar, PW
+do
+    -- candidates: functions that work like the game's Sonar(name)
+    local finders = {}
+    local function hasPW(t)
+        local ok, yes = pcall(function() return typeof(rawget(t, "PlayerWrapper")) == "Instance" end)
+        return ok and yes
+    end
+    -- 1) filtergc (native, fast): the loader table { _require, _lookupTable }
+    if not BootedSonar and type(filtergc) == "function" and not GENV.__HLTestNoFiltergc then
+        local ok, list = pcall(filtergc, "table", { Keys = { "_require", "_lookupTable" } })
+        if ok and type(list) == "table" then
+            for _, o in ipairs(list) do
+                local lt = rawget(o, "_lookupTable")
+                if type(lt) == "table" and hasPW(lt) and type(rawget(o, "_require")) == "function" then
+                    finders[#finders + 1] = { "filtergc", rawget(o, "_require") }
+                end
+            end
+        else
+            step("filtergc failed:", tostring(list))
+        end
+    end
+    -- 2) getgc() functions only: Sonar's lookup closure lives in Sonar.ModuleScriptUtils and keeps the
+    --    module lookup table as an upvalue
+    local getups = (debug and debug.getupvalues) or getupvalues
+    if BootedSonar then
+        -- we started the game client with this loader ourselves: it holds the live modules
+        finders[#finders + 1] = { "started here", function(name) return BootedSonar(name) end }
+    end
+    if #finders == 0 and type(getgc) == "function" and type(getups) == "function" then
+        local ok, list = pcall(getgc)
+        if ok and type(list) == "table" then
+            local tick = os.clock()
+            for _, f in ipairs(list) do
+                if type(f) == "function" then
+                    local okI, src, line = pcall(debug.info, f, "sl")
+                    if okI and type(src) == "string" and src:find("ModuleScriptUtils", 1, true) and line == 39 then
+                        local okU, ups = pcall(getups, f)
+                        if okU and type(ups) == "table" then
+                            for _, u in pairs(ups) do
+                                if type(u) == "table" and hasPW(u) then
+                                    finders[#finders + 1] = { "getgc", f }
+                                    break
+                                end
+                            end
+                        end
+                    end
+                end
+                -- yield often: ZeroPoint stops code that runs ~250 ms without yielding
+                if os.clock() - tick > 0.05 then task.wait() tick = os.clock() end
+            end
+        else
+            step("getgc failed:", tostring(list))
+        end
+    end
+    step(#finders .. " game module loader(s) found in memory")
+    for i, fd in ipairs(finders) do
+        local fn = fd[2]
+        local c, why = playerClient(function(name) return fn(name) end)
+        if c then
+            Sonar = function(name) return fn(name) end
+            PW = c
+            step("using the game's module loader (" .. fd[1] .. ")")
+            break
+        end
+        step("loader #" .. i .. " (" .. fd[1] .. ") no good:", why)
+    end
+    if not Sonar then
+        local okR, req = pcall(function() return require(ReplicatedStorage:WaitForChild("Sonar")) end)
+        if okR then
+            Sonar = req
+            step("using require(Sonar)")
+        else
+            step("require(Sonar) failed:", tostring(req))
+        end
+    end
+end
+
+local function mod(name)
+    if not Sonar then return nil end
+    local lastErr
+    for _ = 1, 20 do
+        local ok, m = pcall(Sonar, name)
+        if ok and m ~= nil then return m end
+        lastErr = ok and "returned nothing" or tostring(m)
+        if not lastErr:find("C stack overflow", 1, true) then break end
+        task.wait(0.5)
+    end
+    step("module " .. name .. " failed:", lastErr)
+    return nil
+end
+
+local M = {} -- game modules
+M.PlayerWrapper = mod("PlayerWrapper")
+
+do
+    local ok, td = pcall(function() return TeleportService:GetLocalPlayerTeleportData() end)
+    F.arrivedByAFKMove = ok and type(td) == "table" and td.antiAFK == true
+end
+
+local madeWrapper, bootShown, wrapperRetryAt = false, nil, nil
+if not PW then
+    local t0 = os.clock()
+    local lastWhy
+    while alive() do
+        local c, why = nil, "PlayerWrapper module did not load"
+        if Sonar then c, why = playerClient(Sonar) end
+        if c then
+            PW = c
+            break
+        end
+        if why ~= lastWhy then
+            step("waiting for player data -", why)
+            lastWhy = why
+        end
+        if IS_ZEROPOINT and Sonar and not madeWrapper and os.clock() >= (wrapperRetryAt or 0) then
+            -- ZeroPoint loads game modules on a thread that can't wait ("task.wait requires a yieldable
+            -- thread"), so the game's WrapperInit dies while creating the player object and GetClient
+            -- waits forever. Do WrapperInit's client part here, on a thread that can wait.
+            madeWrapper = true
+            local okW, errW = pcall(function()
+                -- the server fills PlayerGui.Data bit by bit: the player object reads Data.Metadata etc.
+                -- directly, so wait until the folders it needs are there
+                local data = LocalPlayer:WaitForChild("PlayerGui"):WaitForChild("Data", 60)
+                assert(data, "PlayerGui.Data never arrived")
+                local td = os.clock()
+                local lastFire = os.clock()
+                while os.clock() - td < 90 and not (data:FindFirstChild("Metadata") and data:FindFirstChild("Currency")
+                    and data:FindFirstChild("Stats")) do
+                    if #data:GetChildren() == 0 and os.clock() - lastFire > 30 then
+                        lastFire = os.clock()
+                        pcall(function() Sonar("RemoteUtils").GetRemoteEvent("ClientLoadedRemote"):FireServer() end)
+                    end
+                    setTask(string.format("Waiting for player data folders: %d so far (%.0fs)", #data:GetChildren(), os.clock() - td))
+                    task.wait(1)
+                end
+                setTask("Making the player object (" .. #data:GetChildren() .. " data folders)")
+                assert(data:FindFirstChild("Metadata"), "Data has " .. #data:GetChildren() .. " folders, no Metadata after 90 s")
+                task.wait(3) -- let the rest of the folders arrive
+                local Constants = Sonar("Constants")
+                local PWm = Sonar("PlayerWrapper")
+                local w = Constants.PlayerWrappers and Constants.PlayerWrappers[LocalPlayer]
+                if not w then w = PWm.new(LocalPlayer) end
+                local tw = os.clock()
+                while not w.WrappersLoaded and os.clock() - tw < 15 do task.wait(0.5) end
+                if not w.WrappersLoaded and not w.InitWrappers then
+                    w.InitWrappers = true
+                    local failed = {}
+                    for _, n in ipairs({ "PlayerCohortsWrapper", "LoyaltyHandler", "DailyLoginWrapper",
+                        "PlayerItemsHandler", "PlayerStatsHandler", "ModifiersHandler", "MissionsHandler",
+                        "MissionsWrapper", "BattlepassWrapper", "DiscoveryHandler", "SpeciesUpgradeService" }) do
+                        local okM, sub = pcall(function() return Sonar(n).new(w) end)
+                        if okM then
+                            if type(sub) == "table" and sub.Destroy and w.Maid then pcall(function() w.Maid:GiveTask(sub) end) end
+                        else
+                            failed[#failed + 1] = n .. ": " .. tostring(sub):sub(1, 60)
+                        end
+                    end
+                    LocalPlayer:SetAttribute("InitialWrappers", true)
+                    LocalPlayer:SetAttribute("LoadedWrappers", true)
+                    PWm.Loaded = true
+                    w.WrappersLoaded = true
+                    pcall(function() PWm.PlayerAdded:Fire(LocalPlayer) end)
+                    if #failed > 0 then step("player sub-wrappers failed:", table.concat(failed, " ; ")) end
+                end
+            end)
+            if not okW then
+                -- try again: the data may still be arriving
+                madeWrapper = false
+                wrapperRetryAt = os.clock() + 10
+            end
+            BootInfo = "wrapper: " .. (okW and "made" or tostring(errW):sub(1, 80))
+            step("made the player object ourselves:", okW and "ok" or tostring(errW))
+        end
+        if IS_ZEROPOINT then
+            -- the game's own warnings replace the status line: repeat what we know every 20 s
+            local lastShown = bootShown or 0
+            if os.clock() - lastShown > 20 then
+                bootShown = os.clock()
+                local okD, hasData = pcall(function() return #LocalPlayer.PlayerGui.Data:GetChildren() end)
+                local line = string.format("player data %.0fs | %s | Data=%s | %s",
+                    os.clock() - t0, BootInfo, tostring(okD and hasData), tostring(why))
+                print("[HorseLife] waiting for " .. line)
+                -- the dashboard's "Doing:" line: game warnings can't cover it
+                setTask(line:sub(1, 190))
+            end
+        else
+            setTask("Waiting for player data")
+        end
+        -- ZeroPoint: player data arrives slowly at 10 fps and the player object is made here, so give it longer
+        if os.clock() - t0 > (IS_ZEROPOINT and 420 or 150) then
+            step("no player data after " .. (IS_ZEROPOINT and 420 or 150) .. " s - rejoining | boot: " .. BootInfo)
+            setTask(("Game did not load - rejoining | " .. BootInfo):sub(1, 190))
+            pcall(function() TeleportService:Teleport(MAIN_PLACE, LocalPlayer) end)
+            t0 = os.clock()
+        end
+        task.wait(2)
+    end
+end
+if not alive() then return end
+step("player data ok")
+
+local PD = PW.PlayerData
+
+for _, n in ipairs({
+    "RemoteUtils", "AnimalDataService", "ItemDataService", "ShopService", "TameUtils", "OnboardingService",
+    "PlaceTypeService", "MissionsService", "UnlockSequenceService", "BattlepassService", "DisplayAnimalClient",
+    "Constants", "TrainerPickConfigs", "WorldTeleportClient", "AlternateEventPassService", "AnimalRiggerService",
+    "WinterOnboardingService", "MinigameContext", "SpawnHorsesClient",
+}) do
+    M[n] = mod(n)
+end
+do
+    local missing = {}
+    for _, n in ipairs({ "RemoteUtils", "AnimalDataService", "ItemDataService", "ShopService", "TameUtils",
+        "OnboardingService", "PlaceTypeService", "MissionsService", "WorldTeleportClient", "AnimalRiggerService",
+        "MinigameContext", "SpawnHorsesClient" }) do
+        if not M[n] then missing[#missing + 1] = n end
+    end
+    step(#missing == 0 and "all game modules loaded" or ("missing modules: " .. table.concat(missing, ", ")))
+end
+if not (M.RemoteUtils and M.AnimalDataService and M.ItemDataService and M.ShopService and M.TameUtils) then
+    step("required modules missing - rejoining")
+    setTask("Game modules did not load - rejoining")
+    pcall(function() TeleportService:Teleport(MAIN_PLACE, LocalPlayer) end)
+    return
+end
+
+-- Remotes
+
+function F.invoke(name, ...)
+    if Config.DryRun then
+        log("[dry run] InvokeServer", name, ...)
+        return nil
+    end
+    local r = M.RemoteUtils.GetRemoteFunction(name)
+    return r:InvokeServer(...)
+end
+
+function F.fire(name, ...)
+    if Config.DryRun then
+        log("[dry run] FireServer", name, ...)
+        return
+    end
+    M.RemoteUtils.GetRemoteEvent(name):FireServer(...)
+end
+
+-- Player data helpers
+
+function F.coins()
+    local cur = PD:FindFirstChild("Currency")
+    local c = cur and cur:FindFirstChild("Coins")
+    return c and c.Value or 0
+end
+
+function F.bells()
+    local name = (M.Constants and M.Constants.CurrentEvent and M.Constants.CurrentEvent.EventCurrencyName)
+        or (M.Constants and M.Constants.EventCurrencyName) or "Bells"
+    local ok, v = pcall(function() return PW:GetCurrencyValue(name) end)
+    if ok and typeof(v) == "Instance" then return v.Value end
+    local cur = PD:FindFirstChild("Currency")
+    local c = cur and (cur:FindFirstChild(name) or cur:FindFirstChild("Bells"))
+    return c and c.Value or 0
+end
+
+function F.itemCount(name)
+    local ok, iv = pcall(function() return PW:GetItemValue(name) end)
+    return (ok and iv and iv.Value) or 0
+end
+
+function F.animals()
+    local ok, folder = pcall(function() return PW:GetItemFolder("Animals") end)
+    return ok and folder or nil
+end
+
+function F.sval(obj, name)
+    local v = obj and obj:FindFirstChild(name)
+    return v and v.Value
+end
+
+function F.root()
+    local c = LocalPlayer.Character
+    return c and c:FindFirstChild("HumanoidRootPart")
+end
+
+local SPECIES_EVENT = {}
+function F.isEventSpecies(species)
+    if SPECIES_EVENT[species] == nil then
+        local ok, d = pcall(M.AnimalDataService.GetByName, species)
+        SPECIES_EVENT[species] = ok and type(d) == "table" and d.Event == true or false
+    end
+    return SPECIES_EVENT[species]
+end
+
+-- Lassos
+
+local LASSOS = {}
+do
+    local ok, all = pcall(M.ItemDataService.GetAll)
+    if ok and type(all) == "table" then
+        for k, d in pairs(all) do
+            if type(d) == "table" and d.ToolType == "Lasso" then
+                LASSOS[d.Name or k] = d
+            end
+        end
+    end
+end
+
+local EVENT_LASSOS = {}
+do
+    local master = LASSOS.MasterLasso
+    for name, d in pairs(LASSOS) do
+        if name ~= "MasterLasso" and master and d.Rarity ~= nil and d.Rarity == master.Rarity then
+            table.insert(EVENT_LASSOS, name)
+        end
+    end
+    if #EVENT_LASSOS == 0 then
+        EVENT_LASSOS = { "SnowLasso", "IceLasso", "UndeadLasso", "SpringLasso", "RedVelvetLasso", "SillyLasso",
+            "GhostLasso", "BunnyLasso", "AlienLasso", "CrystalLasso", "CakeLasso", "MedievalLasso" }
+    end
+    table.sort(EVENT_LASSOS)
+end
+local IS_EVENT_LASSO = { MasterLasso = true }
+for _, n in ipairs(EVENT_LASSOS) do IS_EVENT_LASSO[n] = true end
+Session.EventLassos = EVENT_LASSOS
+
+function F.lassoPrice(name)
+    local ok, p = pcall(M.ShopService.GetPriceForItem, name, "Item")
+    if ok and type(p) == "number" and p > 0 then return p end
+    return nil
+end
+
+function F.canUse(species, lasso)
+    local ok, r = pcall(M.TameUtils.IsRequiredLasso, species, lasso)
+    return ok and r == true
+end
+
+function F.points(species, lasso)
+    local ok, r = pcall(M.TameUtils.GetThrowPoints, species, lasso)
+    if ok and tonumber(r) then return tonumber(r) end
+    local d = LASSOS[lasso]
+    return (d and tonumber(d.Points)) or 1
+end
+
+function F.interval(lasso)
+    -- server: > 0.5 s between any two tame actions and >= 0.9 x the lasso's cooldown
+    local d = LASSOS[lasso]
+    return math.max(0.62, ((d and d.Cooldown) or 0.5) * 0.9 + 0.12)
+end
+
+function F.eventLassoCount()
+    local n = 0
+    for _, name in ipairs(EVENT_LASSOS) do
+        n = n + F.itemCount(name)
+    end
+    return n
+end
+
+-- Lasso for a rare spawn: event species -> event lassos first, then Master. Normal species ->
+-- Rainbow, then any other owned lasso, Master only when allowed.
+function F.huntLasso(species)
+    local event = F.isEventSpecies(species)
+    local best, bestPts
+    local candidates = {}
+    if event then
+        for _, n in ipairs(EVENT_LASSOS) do table.insert(candidates, n) end
+    else
+        -- normal species: never spend an event-tier lasso, those are kept for event species
+        table.insert(candidates, "RainbowLasso")
+        for name in pairs(LASSOS) do
+            if name ~= "RainbowLasso" and not IS_EVENT_LASSO[name] then table.insert(candidates, name) end
+        end
+    end
+    -- strongest lasso that can tame it; on a tie the cheaper one, so Rainbows (200) are kept for
+    -- species the farm lassos can't tame
+    local bestPrice
+    for _, name in ipairs(candidates) do
+        if F.itemCount(name) > 0 and F.canUse(species, name) then
+            local pts = F.points(species, name)
+            local price = F.lassoPrice(name) or 1000
+            if not bestPts or pts > bestPts or (pts == bestPts and price < bestPrice) then
+                best, bestPts, bestPrice = name, pts, price
+            end
+        end
+    end
+    if best then return best end
+    if (event or LassoCfg.MasterOnNormal) and F.itemCount("MasterLasso") > 0 and F.canUse(species, "MasterLasso") then
+        return "MasterLasso"
+    end
+    return nil
+end
+
+function F.buyItem(name, amount)
+    local price = F.lassoPrice(name)
+    if not price then return false, name .. " is not sold for coins" end
+    local keep = tonumber(FarmCfg.KeepCoins) or 0
+    amount = math.min(amount, math.floor((F.coins() - keep) / price))
+    if amount <= 0 then return false, "not enough coins" end
+    while amount > 0 do
+        local ok, r = pcall(M.ShopService.CanPurchaseItem, PW, name, "Item", amount)
+        if ok and r == true then break end
+        amount = amount - 1
+    end
+    if amount <= 0 then return false, "the shop refused" end
+    local before = F.itemCount(name)
+    pcall(F.invoke, "PurchaseItemRemote", name, amount)
+    task.wait(0.8)
+    local got = F.itemCount(name) - before
+    if got > 0 then
+        log(string.format("bought %d %s", got, name))
+        return true
+    end
+    return false, "purchase failed"
+end
+
+function F.buyEventLassos()
+    if not LassoCfg.BuySnowLasso then return end
+    local have = F.eventLassoCount()
+    local want = tonumber(LassoCfg.Event) or 0
+    if have >= want then return end
+    local ok, can = pcall(M.ShopService.CanPurchaseEventItem, PW, "SnowLasso", 1)
+    if not (ok and can == true) then return end
+    setTask("Buying a Snow Lasso with Bells")
+    local before = F.itemCount("SnowLasso")
+    if not Config.DryRun then
+        pcall(function() M.ShopService:PurchaseEventItem("SnowLasso", 1) end)
+    end
+    task.wait(1)
+    if F.itemCount("SnowLasso") > before then
+        log("bought a Snow Lasso with Bells")
+    end
+end
+
+function F.buyRainbows()
+    if not LassoCfg.BuyRainbow then return end
+    local need = (tonumber(LassoCfg.Rainbow) or 0) - F.itemCount("RainbowLasso")
+    if need <= 0 then return end
+    local price = F.lassoPrice("RainbowLasso")
+    if not price then return end
+    -- never spend the coins the farm needs for its next lassos, or it can't earn any more
+    local spend = F.coins() - (tonumber(FarmCfg.KeepCoins) or 0) - F.farmReserve()
+    if spend < price then return end
+    setTask("Buying Rainbow Lassos")
+    F.buyItem("RainbowLasso", math.min(need, math.floor(spend / price)))
+end
+
+-- Hotbar, equip, movement
+
+function F.hotbarSlotOf(name)
+    local hb = PD:FindFirstChild("Hotbar")
+    if not hb then return nil end
+    for _, h in ipairs(hb:GetChildren()) do
+        if h.Value == name then return h.Name end
+    end
+    return nil
+end
+
+function F.equip(name)
+    local char = LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not hum then return false end
+    local held = char:FindFirstChildOfClass("Tool")
+    if held and held.Name == name then return true end
+    if not F.hotbarSlotOf(name) then
+        pcall(F.invoke, "SetHotbarRemote", "3", name)
+    end
+    local tool = LocalPlayer.Backpack:WaitForChild(name, 4) or char:FindFirstChild(name)
+    if not tool then return false end
+    if tool.Parent ~= char then
+        pcall(function() hum:EquipTool(tool) end)
+        task.wait(0.6)
+    end
+    return tool.Parent == char
+end
+
+function F.moveNear(pos, dist)
+    local char = LocalPlayer.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return end
+    if Config.DryRun then
+        log(string.format("[dry run] would move %.0f studs", (hrp.Position - pos).Magnitude))
+        return
+    end
+    if (hrp.Position - pos).Magnitude > 300 then
+        pcall(function() LocalPlayer:RequestStreamAroundAsync(pos, 5) end)
+    end
+    local flat = (hrp.Position - pos) * Vector3.new(1, 0, 1)
+    if flat.Magnitude < 1 then flat = Vector3.new(1, 0, 0) end
+    local stand = pos + flat.Unit * (dist or 14) + Vector3.new(0, 3, 0)
+    local look = CFrame.lookAt(stand, Vector3.new(pos.X, stand.Y, pos.Z))
+    -- riding: move the horse (the rider is welded to it), the same way the Chilly Trail ride does
+    local riding = F.ridingModel()
+    if riding then
+        riding:PivotTo(look + Vector3.new(0, 1, 0))
+        local root = PW.CurrentHorse and PW.CurrentHorse.Root
+        if root then root.AssemblyLinearVelocity = Vector3.zero end
+        return
+    end
+    char:PivotTo(look)
+    hrp.AssemblyLinearVelocity = Vector3.zero
+end
+
+-- The horse model you are riding right now, or nil
+function F.ridingModel()
+    local MC = M.MinigameContext
+    if not MC then return nil end
+    local ok, riding = pcall(MC.GetRidingAnimal)
+    if ok and type(riding) == "table" and typeof(riding.Model) == "Instance" and riding.Model.Parent then
+        return riding.Model
+    end
+    return nil
+end
+
+-- Taming anti-cheat: a SuccessfulFeed more than 200 studs from the last tame within 5 s of it is
+-- flagged. Wait out the 5 s (plus margin) before going far after a tame.
+function F.waitBeforeGoing(pos)
+    local last = Session.LastTame
+    if not last then return end
+    local a = last.pos * Vector3.new(1, 0, 1)
+    local b = pos * Vector3.new(1, 0, 1)
+    if (a - b).Magnitude <= 180 then return end
+    while alive() and os.clock() - last.t < 6 do task.wait(0.2) end
+end
+
+-- Wild horses
+
+function F.mobFolder()
+    return workspace:FindFirstChild("MobFolder")
+end
+
+function F.mutationsOf(si)
+    local list = {}
+    local mf = si and si:FindFirstChild("Mutations")
+    if mf then
+        for _, m in ipairs(mf:GetChildren()) do
+            if m:IsA("StringValue") and m.Value ~= "" and m.Value ~= "Nothing" then table.insert(list, m.Value) end
+        end
+    end
+    return list
+end
+
+function F.wildInfo(part)
+    if not part:IsA("BasePart") or not part:FindFirstChild("TameEvent") then return nil end
+    local si = part:FindFirstChild("SlotInfo")
+    if not si then return nil end
+    local species = F.sval(si, "Species") or "?"
+    local rare = part:GetAttribute("RareMutation")
+    local wanted = nil
+    if rare and WANTED[tostring(rare):lower()] then wanted = tostring(rare) end
+    if not wanted then
+        for _, m in ipairs(F.mutationsOf(si)) do
+            if WANTED[tostring(m):lower()] then wanted = tostring(m) break end
+        end
+    end
+    return {
+        part = part,
+        id = part:GetAttribute("ID") or part,
+        species = species,
+        rare = rare,
+        wanted = wanted,
+        event = F.isEventSpecies(species),
+    }
+end
+
+-- Slot objects, not slot names: the game reuses slot names when a horse is removed
+function F.snapshot()
+    local t = {}
+    local folder = F.animals()
+    if folder then for _, s in ipairs(folder:GetChildren()) do t[s] = true end end
+    return t
+end
+
+function F.newSlotSince(before, species)
+    local folder = F.animals()
+    if not folder then return nil end
+    for _, s in ipairs(folder:GetChildren()) do
+        if not before[s] and F.sval(s, "Species") == species then return s end
+    end
+    return nil
+end
+
+function F.closeTamePopup()
+    local ok, display = pcall(M.DisplayAnimalClient.GetDisplay)
+    -- Tamed, AssistTamed, TutorialTamed (new accounts)...
+    if ok and type(display) == "table" and type(display.Type) == "string" and display.Type:find("Tamed", 1, true) then
+        pcall(function() M.DisplayAnimalClient:Stop() end)
+    end
+end
+
+-- Tame one wild horse. lassoFn(info) picks the lasso (it is asked again when one runs out).
+function F.tame(info, lasso, lassoFn, timeout)
+    local part = info.part
+    local before = F.snapshot()
+    local t0 = os.clock()
+    F.waitBeforeGoing(part.Position)
+    if HuntCfg.TameWhileRiding ~= false and not Config.DryRun and not F.ridingModel() then
+        if F.mountHorse() then
+            task.wait(0.5)
+        elseif not Session.RideWarned then
+            Session.RideWarned = true
+            log("no horse could be ridden: taming on foot")
+        end
+    end
+    F.moveNear(part.Position)
+    task.wait(0.3)
+    if not F.equip(lasso) then return "couldn't equip " .. lasso end
+    if Config.DryRun then
+        log("[dry run] would tame", info.species, "with", lasso)
+        return "dry run"
+    end
+    local function fire(action)
+        local te = part:FindFirstChild("TameEvent")
+        if te then te:FireServer(action) end
+    end
+    fire("BeginAggro")
+    local lastFire = os.clock()
+    while alive() and os.clock() - t0 < (timeout or 60) do
+        task.wait(0.1)
+        local slot = F.newSlotSince(before, info.species)
+        if slot then return "ok", slot, lasso end
+        if Session.FarmTaming and Session.HuntWake then return "a rare horse spawned" end
+        if not part.Parent then
+            local t1 = os.clock()
+            while os.clock() - t1 < 2.5 do
+                slot = F.newSlotSince(before, info.species)
+                if slot then return "ok", slot, lasso end
+                task.wait(0.1)
+            end
+            return "the horse disappeared"
+        end
+        if os.clock() - lastFire >= F.interval(lasso) then
+            local r = F.root()
+            if r and (r.Position - part.Position).Magnitude > 60 then F.moveNear(part.Position) end
+            if F.itemCount(lasso) <= 0 then
+                local nextLasso = lassoFn and lassoFn(info)
+                if not nextLasso then return "ran out of lassos" end
+                lasso = nextLasso
+            end
+            local char = LocalPlayer.Character
+            local held = char and char:FindFirstChildOfClass("Tool")
+            if not held or held.Name ~= lasso then F.equip(lasso) end
+            fire("SuccessfulFeed")
+            lastFire = os.clock()
+        end
+    end
+    return "timed out"
+end
+
+-- Status refresh
+
+-- Only the AFK move's teleport data: newer Roblox clients (Delta) refuse game.PrivateServerId on the
+-- client and print a warning every time it is read
+function F.inPrivate()
+    return F.arrivedByAFKMove == true
+end
+
+function F.tutorialDone()
+    local OB = M.OnboardingService
+    if not OB then return true end
+    local ok, done = pcall(function() return OB:HasCompletedTutorial(PW) end)
+    if ok and done == true then return true end
+    local ob = PD:FindFirstChild("Onboarding")
+    local stage = ob and ob:FindFirstChild("TutorialStage")
+    local okC, completed = pcall(function() return OB:GetConfigValue("CompletedTutorialStageValue") end)
+    return stage ~= nil and stage.Value == ((okC and completed) or "Completed")
+end
+
+function F.marketVisited()
+    local vr = PD:FindFirstChild("VisitedRealms")
+    local m = vr and vr:FindFirstChild("Market")
+    return m ~= nil and m.Value == true
+end
+
+function F.refreshStatus()
+    if ZP and type(ZP.stats) == "function" then
+        -- TrackStats columns on the ZeroPoint dashboard (the values from the last refresh)
+        pcall(ZP.stats, {
+            Coins = tonumber(Status.Coins) or 0,
+            RainbowLassos = tonumber(Status.Rainbow) or 0,
+            EventLassos = tonumber(Status.EventLassos) or 0,
+            MutationsCaught = tonumber(Status.Caught) or 0,
+        })
+    end
+    Status.Coins = F.coins()
+    Status.Bells = F.bells()
+    Status.Rainbow = F.itemCount("RainbowLasso")
+    Status.Master = F.itemCount("MasterLasso")
+    Status.EventLassos = F.eventLassoCount()
+    Status.Caught = #State.Caught
+    local last = State.Caught[#State.Caught]
+    if last then Status.LastCatch = string.format("%s %s", tostring(last.mutation), tostring(last.species)) end
+    Status.Server = F.inPrivate() and "Private" or "Public"
+    Status.ServerInfo = string.format("%d players  -  %s  -  %s mode", #Players:GetPlayers(),
+        F.inWinter() and "Christmas Realm" or "Main Realm", tostring(HuntCfg.Mode))
+    local okW, wantP = pcall(F.wantPrivate)
+    if okW and wantP and not F.inPrivate() then
+        -- say why this isn't a private server yet (in place of the mode)
+        local fails = (tonumber(State.PrivateFails) or 0) + (tonumber(State.PrivateBounces) or 0)
+        local wait = (tonumber(State.PrivateRetryAt) or 0) - os.time()
+        local note = "Private: moving soon"
+        if fails > 0 then
+            note = string.format("Private: sent back %dx", fails)
+            if wait > 0 then note = note .. string.format(", retry %dm", math.ceil(wait / 60)) end
+        end
+        Status.ServerInfo = string.format("%d players  -  %s", #Players:GetPlayers(), note)
+    end
+    local counts = {}
+    for _, c in ipairs(State.Caught) do
+        local k = tostring(c.mutation):lower()
+        counts[k] = (counts[k] or 0) + 1
+    end
+    for i, name in ipairs(MUTATION_ROWS) do
+        local n = counts[name:lower()] or 0
+        Status.Rows[i] = {
+            name = name,
+            state = n > 0 and ("Caught x" .. n) or (WANTED[name:lower()] and "Watching" or "Off"),
+            good = n > 0,
+        }
+    end
+    local tut = F.tutorialDone()
+    Status.Rows[9] = { name = "Tutorial", state = tut and "Done" or "Pending", good = tut }
+    local mk = F.marketVisited()
+    Status.Rows[10] = { name = "Market Realm", state = mk and "Unlocked" or "Locked", good = mk }
+    local evWant = tonumber(LassoCfg.Event) or 0
+    local evHave = Status.EventLassos
+    Status.Rows[11] = { name = "Event Lassos", state = string.format("%d / %d", evHave, evWant), good = evHave >= evWant }
+    Status.Rows[12] = { name = "Bells / Points", state = string.format("%s / %d", fmt(Status.Bells), F.eventPoints()),
+        good = Status.Bells >= 125 }
+    local rWant = math.max(tonumber(LassoCfg.Rainbow) or 0, 1)
+    Status.Progress = (math.min(Status.Rainbow / rWant, 1) + math.min(evHave / math.max(evWant, 1), 1)) / 2
+end
+
+-- Tutorial
+
+function F.skipTutorial()
+    if not Config.AutoSkipTutorial or F.tutorialDone() then return false end
+    local OB = M.OnboardingService
+    if not OB then return false end
+    if os.clock() < (Session.TutorialRetryAt or 0) then return false end
+    Session.TutorialRetryAt = os.clock() + 60
+    setTask("Skipping the tutorial")
+
+    -- Old guide tutorial: the game's own skip button (shown from beat 5 on)
+    local okS, canSkip = pcall(OB.CanSkipGuide, PW)
+    if okS and canSkip == true then
+        local ok, res = pcall(F.invoke, "SkipOnboardingGuideRemote")
+        log("guide skip:", ok, res)
+    end
+
+    -- Trainer-pick tutorial (GuideV3 / GuideV4): claim the starter horse the pick screen gives.
+    -- Same call as TrainerArrivalClient: (path key, horse name, wings). V4 prefills the name with
+    -- the path's horse and has wings on by default.
+    local okH, starter = pcall(OB.GetStarterHorseSlot, PW)
+    local okP, isPick = pcall(function() return OB.IsGuideV4Player(PW) or OB.IsGuideV3Player(PW) end)
+    if not (okH and starter) and okP and isPick then
+        local tpc = M.TrainerPickConfigs
+        local okV4, isV4 = pcall(OB.IsGuideV4Player, PW)
+        local paths = tpc and ((okV4 and isV4) and (tpc.V4 and tpc.V4.Paths) or tpc.Paths)
+        local want = tostring(Config.StarterPath or "Strength")
+        local chosen, fallback
+        for _, p in pairs(type(paths) == "table" and paths or {}) do
+            -- a path with a Price is paid with Robux: never take it
+            if type(p) == "table" and p.Key and not p.Price then
+                if p.Key == want then chosen = p end
+                fallback = fallback or p
+            end
+        end
+        chosen = chosen or fallback
+        if chosen then
+            local name = chosen.Horse or chosen.Key
+            local ok, res = pcall(F.invoke, "ClaimTrainerPickStarterRemote", chosen.Key, name, (okV4 and isV4) == true)
+            log("starter claim:", chosen.Key, name, ok, res)
+            task.wait(2)
+        end
+    end
+
+    -- Finish. The server only accepts "Completed" from a player at stage "Breeding" or
+    -- "TutorialMissions", and "TutorialMissions" itself has no condition, so set that first.
+    local okC, completed = pcall(function() return OB:GetConfigValue("CompletedTutorialStageValue") end)
+    completed = (okC and completed) or "Completed"
+    local ok, res = pcall(F.invoke, "SetOnboardingTutorialStageRemote", completed)
+    log("tutorial complete (direct):", ok, res)
+    if not (ok and res == true) and not F.tutorialDone() then
+        local ok2, res2 = pcall(F.invoke, "SetOnboardingTutorialStageRemote", "TutorialMissions")
+        log("tutorial stage TutorialMissions:", ok2, res2)
+        task.wait(1)
+        ok, res = pcall(F.invoke, "SetOnboardingTutorialStageRemote", completed)
+        log("tutorial complete:", ok, res)
+    end
+    task.wait(2)
+    if F.tutorialDone() and not Config.DryRun then
+        webhook("Tutorial skipped", "Starter horse claimed and tutorial finished.", 0x34D399)
+        -- the game's tutorial screens are still up in this server: rejoin for a clean start
+        setTask("Tutorial done - rejoining for a clean start")
+        task.wait(2)
+        pcall(function() TeleportService:Teleport(MAIN_PLACE, LocalPlayer) end)
+        local t = os.clock()
+        while alive() and os.clock() - t < 30 do task.wait(1) end
+    end
+    return true
+end
+
+-- Missions: mailbox letters, daily/weekly/event missions, journey steps, pass tiers
+
+function F.claimNewMissions()
+    local NMW = PW.NewMissionsWrapper
+    if not NMW then return 0 end
+    local ok, missions = pcall(function() return NMW:GetMissions() end)
+    if not (ok and type(missions) == "table") then return 0 end
+    local claimed = 0
+    for _, m in pairs(missions) do
+        if type(m) == "table" and m.MissionName then
+            local okT, tasks = pcall(function() return m:GetTasks() end)
+            if okT and type(tasks) == "table" then
+                for _, t in pairs(tasks) do
+                    local okC, can = pcall(function() return t:IsClaimable() end)
+                    local okL, locked = pcall(function() return m:IsTaskLockedByOrder(t) end)
+                    if okC and can == true and not (okL and locked == true) and t.TaskValue then
+                        pcall(F.fire, "ClaimNewMission", { MissionId = m.MissionName, TaskId = t.TaskValue.Name })
+                        claimed = claimed + 1
+                        task.wait(0.4)
+                    end
+                end
+            end
+            local okD, done = pcall(function() return m:IsComplete() end)
+            local okK, isClaimed = pcall(function() return m:IsClaimed() end)
+            if okD and done == true and okK and isClaimed == false then
+                pcall(F.fire, "ClaimNewMission", { MissionId = m.MissionName })
+                claimed = claimed + 1
+                task.wait(0.4)
+            end
+        end
+    end
+    return claimed
+end
+
+function F.claimJourneys()
+    local MS = M.MissionsService
+    local su = PD:FindFirstChild("Missions") and PD.Missions:FindFirstChild("SpeciesUnlocks")
+    if not (MS and su) then return end
+    for _, sp in ipairs(su:GetChildren()) do
+        local missions = sp:FindFirstChild("Missions")
+        if missions then
+            for _, mv in ipairs(missions:GetChildren()) do
+                local claimedV = mv:FindFirstChild("Claimed")
+                if claimedV and not claimedV.Value then
+                    for _, idx in ipairs({ tonumber(mv.Name) or mv.Name, mv.Name }) do
+                        local ok, can = pcall(MS.CanClaimSpeciesUnlockMission, PW, sp.Name, idx)
+                        if ok and can == true then
+                            pcall(F.invoke, "ClaimSpeciesUnlockMissionRemote", sp.Name, idx)
+                            task.wait(0.5)
+                            break
+                        end
+                    end
+                end
+            end
+        end
+        local claimed = sp:FindFirstChild("Claimed")
+        if claimed and not claimed.Value then
+            local ok, can = pcall(MS.CanClaimSpeciesUnlockMission, PW, sp.Name, nil)
+            if ok and can == true then
+                pcall(F.invoke, "ClaimSpeciesUnlockMissionRemote", sp.Name)
+                task.wait(0.5)
+            end
+        end
+    end
+end
+
+function F.claimPassTiers()
+    local bpf = PD:FindFirstChild("Battlepasses")
+    local USS = M.UnlockSequenceService
+    if not (bpf and USS) then return end
+    Session.PassXP = Session.PassXP or {}
+    for _, bp in ipairs(bpf:GetChildren()) do
+        local active = bp:FindFirstChild("Active")
+        local xpV = bp:FindFirstChild("XP")
+        local xp = xpV and xpV.Value or 0
+        -- try again only once XP has changed: the next tier is reported even before it is earned
+        if active and active.Value and xp > 0 and Session.PassXP[bp.Name] ~= xp then
+            Session.PassXP[bp.Name] = xp
+            local seq
+            local ok1, s1 = pcall(USS.GetSequence, bp.Name)
+            if ok1 and type(s1) == "table" then seq = s1 end
+            if not seq and M.BattlepassService then
+                local ok2, s2 = pcall(M.BattlepassService.GetBattlepassSequence, bp.Name)
+                if ok2 and type(s2) == "table" then seq = s2 end
+            end
+            if seq and seq.GetNextTierToUnlock then
+                for _ = 1, 5 do
+                    local okN, tier = pcall(function() return seq:GetNextTierToUnlock(PW, "Default") end)
+                    if not (okN and tier) then break end
+                    local okR, res
+                    if Config.DryRun then
+                        log("[dry run] would claim", bp.Name, "tier")
+                        break
+                    end
+                    okR, res = pcall(USS.RequestToClaimTier, { Sequence = seq, Track = "Default", Tier = tier })
+                    if not (okR and res == true) then break end
+                    log("claimed a", bp.Name, "tier")
+                    task.wait(0.5)
+                end
+            end
+        end
+    end
+end
+
+function F.claimAll()
+    if not Config.AutoClaimMissions then return end
+    if os.clock() < (Session.NextClaim or 0) then return end
+    Session.NextClaim = os.clock() + 60
+    setTask("Claiming finished missions")
+    local before = F.itemCount("MasterLasso")
+    pcall(F.claimNewMissions)
+    pcall(F.claimJourneys)
+    pcall(F.claimPassTiers)
+    local got = F.itemCount("MasterLasso") - before
+    if got > 0 then log("missions gave", got, "Master Lasso(s)") end
+end
+
+-- Market (trade) Realm: License the Horse (Horse journey) -> Breeding Mastery -> start the Pony
+-- journey -> the Market Realm unlocks -> visit it once (that completes "Unlock the Market Realm")
+
+function F.speciesData(name)
+    local su = PD:FindFirstChild("Missions") and PD.Missions:FindFirstChild("SpeciesUnlocks")
+    return su and su:FindFirstChild(name)
+end
+
+function F.horseLicensed()
+    local h = F.speciesData("Horse")
+    return h ~= nil and F.sval(h, "Completed") == true
+end
+
+function F.gender(slot)
+    local ok, g = pcall(M.AnimalDataService.GetGender, slot)
+    return ok and g or F.sval(slot, "Gender")
+end
+
+function F.isAdult(slot)
+    local ok, a = pcall(M.AnimalDataService.GetAge, slot)
+    return ok and a == "Adult"
+end
+
+-- Breed a pair and claim the foal: the Horse journey's "Breed a horse" and "Claim your foal" steps
+function F.breedStep()
+    local folder = F.animals()
+    if not folder then return end
+    local ADS = M.AnimalDataService
+    local mares, stallions = {}, {}
+    for _, s in ipairs(folder:GetChildren()) do
+        local okC, hasChild = pcall(ADS.HasChild, s)
+        if okC and hasChild then
+            local okT, left = pcall(ADS.GetBirthTimeLeft, PW, s)
+            local okB, canBirth = pcall(ADS.CanBirthSlot, PW, s)
+            if (okT and (left or 0) <= 0) and okB and canBirth == true then
+                setTask("Claiming a foal")
+                pcall(F.invoke, "BirthSlotRemote", s.Name)
+                task.wait(1)
+                return
+            end
+        elseif F.isAdult(s) and not State.FarmTamed[s.Name] then -- never breed a horse that is about to be sold
+            local g = F.gender(s)
+            if g == "Female" or g == "Both" then table.insert(mares, s) end
+            if g == "Male" or g == "Both" then table.insert(stallions, s) end
+        end
+    end
+    for _, mare in ipairs(mares) do
+        for _, st in ipairs(stallions) do
+            if st ~= mare then
+                local ok, r = pcall(ADS.CanBreedSlots, PW, st, mare)
+                if ok and r == true then
+                    setTask("Breeding for the Horse journey")
+                    pcall(F.invoke, "BreedSlotsRemote", st.Name, mare.Name)
+                    task.wait(1)
+                    return
+                end
+            end
+        end
+    end
+end
+
+function F.marketStep()
+    if not Config.AutoUnlockMarket or F.marketVisited() then return end
+    if os.clock() < (Session.NextMarket or 0) then return end
+    Session.NextMarket = os.clock() + 90
+    local PTS = M.PlaceTypeService
+    if not F.horseLicensed() then
+        pcall(F.breedStep)
+        return
+    end
+    -- Breeding Mastery step "Buy a Rare lasso": one Woven Lasso
+    if F.itemCount("WovenLasso") <= 0 and not State.BoughtWoven then
+        if F.buyItem("WovenLasso", 1) then
+            State.BoughtWoven = true
+            saveState()
+        end
+    end
+    local okS, canStart = pcall(M.MissionsService.CanStartSpeciesUnlock, PW, "Pony")
+    if okS and canStart == true then
+        setTask("Starting the Pony journey")
+        pcall(F.invoke, "StartSpeciesUnlockRemote", "Pony")
+        task.wait(1)
+    end
+    if PTS then
+        local okB, shows = pcall(PTS.ShowsUnlockButton, PD, "Market")
+        if okB and shows == true then
+            setTask("Unlocking the Market Realm")
+            pcall(F.invoke, "TrainerLessonRemote", "UnlockRealm", "Market")
+            task.wait(1)
+        end
+        local okU, unlocked = pcall(PTS.IsGuideUnlocked, PD, "Market")
+        if okU and unlocked == true and os.time() > (tonumber(State.MarketTryAt) or 0) then
+            State.MarketTryAt = os.time() + 1800
+            saveState()
+            if F.inPrivate() then
+                State.MarketTryAt = 0
+                saveState()
+                F.leavePrivate("visiting the Market Realm (not allowed from a private server)")
+                return
+            end
+            setTask("Visiting the Market Realm once")
+            if not Config.DryRun and M.WorldTeleportClient then
+                pcall(M.WorldTeleportClient.TeleportToRealm, "Market", "Market Realm")
+                local t = os.clock()
+                while alive() and os.clock() - t < 30 do task.wait(1) end
+            end
+        end
+    end
+end
+
+-- Coin farm: tame wild normal horses with cheap lassos and sell them (124-274 coins each)
+
+local FARM_LASSOS = { "TornLasso", "StringLasso", "WovenLasso", "BraidedLasso", "GoldLasso", "VibrantLasso", "WesternLasso" }
+
+function F.farmLasso(species)
+    local name = tostring(FarmCfg.FarmLasso or "WesternLasso")
+    if F.itemCount(name) > 0 and F.canUse(species, name) then return name end
+    -- other cheap lassos we already own (free ones from rewards first)
+    for _, n in ipairs(FARM_LASSOS) do
+        if F.itemCount(n) > 0 and F.canUse(species, n) then return n end
+    end
+    -- stuck: no farm lasso and no coins for one. One Rainbow Lasso tames a horse that sells for about
+    -- what it cost, which gets the farm going again
+    if Session.FarmStuck and F.itemCount("RainbowLasso") > 0 and F.canUse(species, "RainbowLasso") then
+        return "RainbowLasso"
+    end
+    return nil
+end
+
+-- Coins kept back for the farm's next 3 lassos while it still has farming to do
+function F.farmReserve()
+    if not F.needFarm() then return 0 end
+    local name = tostring(FarmCfg.FarmLasso or "WesternLasso")
+    local have = F.itemCount(name)
+    for _, n in ipairs(FARM_LASSOS) do
+        if n ~= name then have = have + F.itemCount(n) end
+    end
+    return math.max(0, 3 - have) * (F.lassoPrice(name) or 90)
+end
+
+function F.isFarmTarget(info)
+    if info.rare or info.wanted or info.event then return false end
+    if info.species == "Fairy" or info.species == "Horse_Boss" then return false end
+    return true
+end
+
+function F.pickFarmTarget()
+    local folder = F.mobFolder()
+    local r = F.root()
+    if not (folder and r) then return nil end
+    local wantPony = F.horseLicensed() and not F.marketVisited() and Config.AutoUnlockMarket
+    local best, bestScore
+    local now = os.clock()
+    Session.Blacklist = Session.Blacklist or {}
+    for _, part in ipairs(folder:GetChildren()) do
+        local ok, info = pcall(F.wildInfo, part)
+        if ok and info and F.isFarmTarget(info) and not ((Session.Blacklist[info.id] or 0) > now) then
+            local score = -(part.Position - r.Position).Magnitude / 100
+            if wantPony and info.species == "Pony" then score = score + 50 end
+            if not bestScore or score > bestScore then best, bestScore = info, score end
+        end
+    end
+    return best
+end
+
+-- The Horse journey needs one Horse foal: keep a tamed adult Horse whose gender the stable lacks
+-- (the starter counts, so usually one mare is kept).
+function F.keepAsBreeder(slot)
+    if not Config.AutoUnlockMarket or F.horseLicensed() then return false end
+    if F.sval(slot, "Species") ~= "Horse" or not F.isAdult(slot) then return false end
+    local g = F.gender(slot)
+    local haveG = {}
+    local folder = F.animals()
+    for name in pairs(State.Breeders) do
+        if not (folder and folder:FindFirstChild(name)) then State.Breeders[name] = nil end
+    end
+    for _, s in ipairs(folder and folder:GetChildren() or {}) do
+        if s ~= slot and not State.FarmTamed[s.Name] and F.sval(s, "Species") == "Horse" and F.isAdult(s) then
+            local sg = F.gender(s)
+            if sg == "Both" then
+                haveG.Male = true
+                haveG.Female = true
+            elseif sg then
+                haveG[sg] = true
+            end
+        end
+    end
+    if g == "Both" then g = (not haveG.Female) and "Female" or "Male" end
+    if g and not haveG[g] then
+        State.Breeders[slot.Name] = true
+        saveState()
+        return true
+    end
+    return false
+end
+
+function F.sellable(slot)
+    if State.Protected[slot.Name] or State.Breeders[slot.Name] then return false end
+    if F.sval(slot, "Favorite") == true then return false end
+    local okC, pregnant = pcall(M.AnimalDataService.HasChild, slot)
+    if okC and pregnant then return false end
+    for _, m in ipairs(F.mutationsOf(slot)) do
+        if WANTED[tostring(m):lower()] then return false end
+    end
+    if F.isEventSpecies(F.sval(slot, "Species") or "") then return false end
+    local ok, r = pcall(M.AnimalDataService.CanSellSlot, PW, slot)
+    return ok and r == true
+end
+
+-- Horses the farm tamed are kept in the state file (slot name -> species), so a rejoin between the
+-- tame and the sale can't strand them. Only those are ever sold, and only if the slot still holds the
+-- same species and passes every check in F.sellable.
+function F.sellFarmed()
+    local folder = F.animals()
+    if not folder or next(State.FarmTamed) == nil then return end
+    local names = {}
+    for name, species in pairs(State.FarmTamed) do
+        local slot = folder:FindFirstChild(name)
+        if slot and F.sval(slot, "Species") == species and F.sellable(slot) then table.insert(names, name) end
+        State.FarmTamed[name] = nil
+    end
+    saveState()
+    if #names == 0 then return end
+    local before = F.coins()
+    pcall(F.invoke, "SellSlotsRemote", names)
+    task.wait(1)
+    log(string.format("sold %d horse(s) for %d coins", #names, F.coins() - before))
+end
+
+function F.needFarm()
+    if not FarmCfg.Enabled then return false end
+    local rainbowShort = LassoCfg.BuyRainbow and F.itemCount("RainbowLasso") < (tonumber(LassoCfg.Rainbow) or 0)
+    return rainbowShort or F.coins() < (tonumber(FarmCfg.Target) or 0)
+end
+
+-- Open "Pet N horses" mission tasks (mailbox / daily): they pay coins and lassos, which is the way
+-- out when an account has no coins and no lasso left
+function F.petTaskOpen()
+    local NMW = PW.NewMissionsWrapper
+    if not NMW then return false end
+    local ok, missions = pcall(function() return NMW:GetMissions() end)
+    if not (ok and type(missions) == "table") then return false end
+    for _, m in pairs(missions) do
+        local okT, tasks = pcall(function() return m:GetTasks() end)
+        if okT and type(tasks) == "table" then
+            for _, t in pairs(tasks) do
+                if type(t) == "table" and t.TaskData and t.TaskData.Type == "PetAnySpecies" and t.TaskValue then
+                    local amt = t.TaskValue:FindFirstChild("Amount")
+                    local okC, claimed = pcall(function() return t:IsClaimed() end)
+                    local okL, locked = pcall(function() return m:IsTaskLockedByOrder(t) end)
+                    if not (okC and claimed == true) and not (okL and locked == true)
+                        and amt and (tonumber(amt.Value) or 0) < (tonumber(t.TaskData.Amount) or 1) then
+                        return true
+                    end
+                end
+            end
+        end
+    end
+    return false
+end
+
+-- Pet the horse that is out (the server only accepts a brought-out one; 10 min cooldown per horse,
+-- and the game ignores swapping horses from here, so a "pet 2" task takes about 10 minutes)
+function F.petStep()
+    if os.clock() < (Session.NextPet or 0) then return false end
+    Session.NextPet = os.clock() + 20
+    if Config.DryRun or not F.petTaskOpen() then return false end
+    local folder = F.animals()
+    if not folder then return false end
+    local function ready(slot)
+        local lb = slot and slot:FindFirstChild("LastBondPet")
+        local okT, now = pcall(function() return workspace:GetServerTimeNow() end)
+        return lb and okT and now - (tonumber(lb.Value) or 0) > 605
+    end
+    local m = F.horseModel() or F.bringOutHorse()
+    local slot = m and folder:FindFirstChild(m.Name)
+    if not (slot and ready(slot)) then return false end
+    setTask("Petting your horse (mission reward)")
+    local ok, r = pcall(F.invoke, "PetHorseRemote", slot.Name)
+    if ok and r == true then
+        log("petted horse", slot.Name, "for a mission")
+        Session.NextClaim = 0 -- claim the reward on the next pass
+        return true
+    end
+    return false
+end
+
+function F.farmStep()
+    if not F.needFarm() then return false end
+    pcall(F.petStep)
+    F.sellFarmed() -- anything tamed before a rejoin
+    local okRoom, room = pcall(function() return PW:CanGiveItem("Animals") end)
+    if okRoom and room ~= true then
+        F.sellFarmed()
+        okRoom, room = pcall(function() return PW:CanGiveItem("Animals") end)
+        if okRoom and room ~= true then
+            setTask("Stables are full - free a slot to keep farming")
+            return false
+        end
+    end
+    local info = F.pickFarmTarget()
+    if not info then
+        setTask("Farming: no wild horse nearby, waiting for spawns")
+        return false
+    end
+    local lasso = F.farmLasso(info.species)
+    if not lasso then
+        -- the configured lasso, or the best cheaper one we can afford (a new account starts with 0
+        -- coins: the first mission rewards only cover a Torn Lasso)
+        local name = tostring(FarmCfg.FarmLasso or "WesternLasso")
+        local ok, why = F.buyItem(name, 3)
+        if not ok then
+            for _, n in ipairs({ "VibrantLasso", "WovenLasso", "StringLasso", "TornLasso" }) do
+                if n ~= name and F.canUse(info.species, n) and F.buyItem(n, 1) then
+                    ok = true
+                    break
+                end
+            end
+        end
+        if not ok then
+            Session.FarmStuck = true
+            lasso = F.farmLasso(info.species)
+            if lasso then
+                log("no coins for a farm lasso: using a " .. lasso .. " to get going again")
+            else
+                local p = F.lassoPrice("TornLasso") or 50
+                if os.clock() > (Session.StuckLogAt or 0) then
+                    Session.StuckLogAt = os.clock() + 300
+                    local folder = F.animals()
+                    log(string.format("farm stuck: %d coins, Rainbow %d, Western %d, Torn %d, %d horses in the stable, %d waiting to be sold",
+                        F.coins(), F.itemCount("RainbowLasso"), F.itemCount("WesternLasso"), F.itemCount("TornLasso"),
+                        folder and #folder:GetChildren() or -1, (function() local n = 0 for _ in pairs(State.FarmTamed) do n = n + 1 end return n end)()))
+                end
+                if F.coins() < p then
+                    setTask(string.format("Farming: need %d coins for a first lasso - claiming missions", p))
+                else
+                    setTask("Farming: can't get a " .. name .. " (" .. tostring(why) .. ")")
+                end
+                return false
+            end
+        else
+            Session.FarmStuck = false
+            lasso = F.farmLasso(info.species)
+            if not lasso then return false end
+        end
+    end
+    setTask(string.format("Farming coins: taming a %s with %s", info.species, lasso))
+    Session.FarmTaming = true
+    local okT, res, slot = pcall(F.tame, info, lasso, function(i) return F.farmLasso(i.species) end, 45)
+    Session.FarmTaming = false
+    if not okT then
+        log("farm tame error:", res)
+        res = "error"
+    end
+    if res == "ok" and slot then
+        local r = F.root()
+        Session.LastTame = { t = os.clock(), pos = r and r.Position or info.part.Position }
+        F.closeTamePopup()
+        if not F.keepAsBreeder(slot) then
+            State.FarmTamed[slot.Name] = info.species
+            saveState()
+            F.sellFarmed()
+        end
+    else
+        Session.Blacklist[info.id] = os.clock() + 60
+        log("farm tame failed:", res)
+    end
+    return true
+end
+
+-- Christmas event: the Christmas Realm, presents, Event Track
+-- Event lassos come from presents (Snow Lasso ~1.5% per drop), Event Track tier 1 (5 Snow Lassos at
+-- 100 points) and the Bell shop (125 Bells). Every tame uses one lasso up (tested), so taming plain
+-- event horses for points (+5 each) costs more lassos than the track gives back: not done here.
+
+function F.inWinter()
+    if game.PlaceId == WINTER_PLACE then return true end
+    local PTS = M.PlaceTypeService
+    if not PTS then return false end
+    local ok, t = pcall(PTS.GetPlaceType, game.PlaceId)
+    return ok and t == "Fantasy"
+end
+
+function F.eventActive()
+    local AEP = M.AlternateEventPassService
+    if not AEP then return false end
+    local ok, a = pcall(AEP.IsActive)
+    return ok and a == true
+end
+
+function F.eventFolder()
+    local AEP = M.AlternateEventPassService
+    if not AEP then return nil end
+    local ok, name = pcall(AEP.GetEventName)
+    local evs = PD:FindFirstChild("Events")
+    if not (evs and ok and type(name) == "string") then return nil end
+    return evs:FindFirstChild(name)
+end
+
+function F.eventPoints()
+    local ev = F.eventFolder()
+    local p = ev and ev:FindFirstChild("Points")
+    return p and p.Value or 0
+end
+
+-- Claim the free slots of one Event Track tier, if the points cover it (the server checks too)
+function F.claimTier(i)
+    local AEP = M.AlternateEventPassService
+    local ev = F.eventFolder()
+    local pass = ev and ev:FindFirstChild("EventPass")
+    local okR, rewards = pcall(AEP.GetRewards)
+    local r = okR and type(rewards) == "table" and rewards[i]
+    if not (pass and type(r) == "table") then return end
+    if F.eventPoints() < (tonumber(r.PointsNeeded) or math.huge) then return end
+    local okS, slots = pcall(AEP.GetRewardSlotCount, i, r)
+    for slot = 1, (okS and tonumber(slots)) or 1 do
+        local okN, vname = pcall(AEP.GetClaimValueName, i, slot)
+        local v = okN and pass:FindFirstChild(tostring(vname))
+        local okU, open = pcall(AEP.IsRewardSlotUnlocked, r, slot)
+        if v and v.Value == false and okU and open == true then
+            setTask("Claiming Event Track tier " .. i)
+            local ok, res, msg = pcall(F.invoke, "ClaimAlternateEventReward", i, slot)
+            log("event track tier", i, "slot", slot, "->", tostring(ok and res), tostring(msg))
+            task.wait(1)
+        end
+    end
+end
+
+-- Claim every free Event Track tier the points cover
+function F.claimEventTrack()
+    if not (EventCfg.ClaimTrack and F.eventActive()) then return end
+    if os.clock() < (Session.NextTrack or 0) then return end
+    Session.NextTrack = os.clock() + 60
+    local okR, rewards = pcall(M.AlternateEventPassService.GetRewards)
+    if not (okR and type(rewards) == "table") then return end
+    for i = 1, #rewards do F.claimTier(i) end
+end
+
+function F.horseModel()
+    local chars = workspace:FindFirstChild("Characters")
+    local me = chars and chars:FindFirstChild(LocalPlayer.Name)
+    local a = me and me:FindFirstChild("Animals")
+    if not a then return nil end
+    for _, m in ipairs(a:GetChildren()) do
+        if m:IsA("Model") then return m end
+    end
+    return nil
+end
+
+-- Presents are broken by a horse: bring one out (a kept horse, never one waiting to be sold)
+function F.bringOutHorse()
+    local m = F.horseModel()
+    if m then return m end
+    if os.clock() < (Session.NextBringOut or 0) then return nil end
+    Session.NextBringOut = os.clock() + 30
+    local ARS, folder = M.AnimalRiggerService, F.animals()
+    if not (ARS and folder) then return nil end
+    local pick
+    for _, s in ipairs(folder:GetChildren()) do
+        if not State.FarmTamed[s.Name] and F.isAdult(s) then
+            local ok, can = pcall(ARS.CanEquipAnimal, PW, s)
+            if ok and can == true then
+                pick = s
+                break
+            end
+        end
+    end
+    if not pick then return nil end
+    if Config.DryRun then
+        log("[dry run] would bring out horse", pick.Name)
+        return nil
+    end
+    pcall(ARS.EquipAnimal, PW, pick)
+    local t = os.clock()
+    while alive() and os.clock() - t < 6 do
+        task.wait(0.3)
+        m = F.horseModel()
+        if m then return m end
+    end
+    return nil
+end
+
+-- Break the nearest present (50 hp, 2 per hit). Runs until the event-lasso target is reached.
+function F.presentStep()
+    if not (EventCfg.OpenPresents and F.inWinter()) then return false end
+    if F.eventLassoCount() >= (tonumber(LassoCfg.Event) or 0) then return false end
+    local inter = workspace:FindFirstChild("Interactions")
+    local res = inter and inter:FindFirstChild("Resource")
+    local r = F.root()
+    if not (res and r) then return false end
+    -- presents were tested with the horse out beside you, not ridden: get off first
+    if F.ridingModel() and not Config.DryRun then
+        F.dismount()
+        task.wait(1)
+    end
+    local horse = F.bringOutHorse()
+    if not horse then
+        setTask("Presents: couldn't bring out a horse")
+        return false
+    end
+    Session.PresentSkip = Session.PresentSkip or {}
+    local now = os.clock()
+    local best, bestD
+    for _, p in ipairs(res:GetChildren()) do
+        if p.Name == "Presents" and (tonumber(p:GetAttribute("Value")) or 0) > 0 and p:FindFirstChild("RemoteEvent")
+            and not ((Session.PresentSkip[p] or 0) > now) then
+            local d = (p:GetPivot().Position - r.Position).Magnitude
+            if not bestD or d < bestD then best, bestD = p, d end
+        end
+    end
+    if not best then
+        setTask("Presents: none standing, waiting for respawns")
+        return false
+    end
+    local pos = best:GetPivot().Position
+    Session.PresentSkip[best] = now + 300
+    Status.Mode = "Event"
+    setTask(string.format("Opening a present for a Snow Lasso (event lassos %d / %d)",
+        F.eventLassoCount(), tonumber(LassoCfg.Event) or 0))
+    F.waitBeforeGoing(pos)
+    F.moveNear(pos, 7)
+    if Config.DryRun then
+        log("[dry run] would break a present", math.floor(bestD), "studs away")
+        return true
+    end
+    task.wait(2) -- let the horse catch up
+    local remote = best:FindFirstChild("RemoteEvent")
+    local before = F.eventLassoCount()
+    local busy = false
+    local t0 = os.clock()
+    while alive() and os.clock() - t0 < 90 and not Session.HuntWake do
+        if not best.Parent or (tonumber(best:GetAttribute("Value")) or 0) <= 0 then break end
+        local rr = F.root()
+        if rr and (rr.Position - pos).Magnitude > 30 then F.moveNear(pos, 7) end
+        if not busy then
+            busy = true
+            task.spawn(function()
+                -- the hit that breaks it can take a long time to return
+                pcall(remote.InvokeServer, remote, horse)
+                busy = false
+            end)
+        end
+        task.wait(1.25)
+    end
+    task.wait(1.5)
+    State.PresentsOpened = (tonumber(State.PresentsOpened) or 0) + 1
+    saveState()
+    local got = F.eventLassoCount() - before
+    if got > 0 then
+        log("a present dropped", got, "event lasso(s)")
+        webhook("Snow Lasso from a present", string.format("**%s** got a Snow Lasso from a present (%d presents opened).",
+            LocalPlayer.Name, State.PresentsOpened), 0x34D399)
+    end
+    return true
+end
+
+-- Should this account be in the Christmas Realm right now?
+function F.wantWinter()
+    if not (EventCfg.Enabled and F.eventActive()) then return false end
+    if not F.tutorialDone() then return false end
+    -- the portal refused us or wasn't there: try again later instead of blocking everything else
+    if os.time() < (tonumber(State.WinterBlockedUntil) or 0) and not F.inWinter() then return false end
+    -- (no longer waits for the Market Realm: event species need event lassos even when you AFK in the
+    -- main realm, and the Market chain can get stuck on journey steps the script doesn't do)
+    -- coins and Rainbow Lassos first: farming tames main-realm Horses, which the realm doesn't have
+    if F.needFarm() then return false end
+    local stay = EventCfg.StayInRealm and not (State.GoPrivate and Config.PrivateAfterEventCatch and Config.PrivateServer ~= false)
+    if stay then return true end
+    return F.eventLassoCount() < (tonumber(LassoCfg.Event) or 0)
+end
+
+-- Main realm -> Christmas Realm through its portal. The game refuses this trip from a private
+-- server (tested), so it only runs in public servers.
+function F.goWinter()
+    if F.inPrivate() or F.inWinter() then return false end
+    if os.time() < (tonumber(State.WinterTryAt) or 0) then return false end
+    local inter = workspace:FindFirstChild("Interactions")
+    local portal = inter and inter:FindFirstChild("ChristmasPortal")
+    local part = portal and portal:FindFirstChild("InteractPart")
+    if portal and not part and not Config.DryRun then
+        -- the map streams in around you: far from the portal only its empty model exists
+        setTask("Going to the Christmas Realm portal")
+        local okP, pivot = pcall(function() return portal:GetPivot().Position end)
+        if okP and pivot then
+            pcall(function() LocalPlayer:RequestStreamAroundAsync(pivot, 10) end)
+            part = portal:FindFirstChild("InteractPart")
+            if not part then
+                F.moveNear(pivot, 20)
+                part = portal:WaitForChild("InteractPart", 10)
+            end
+        end
+    end
+    if not (part and M.WorldTeleportClient) then
+        Session.WinterMissingSince = Session.WinterMissingSince or os.clock()
+        if os.clock() - Session.WinterMissingSince > 90 then
+            Session.WinterMissingSince = nil
+            State.WinterBlockedUntil = os.time() + 1800
+            saveState()
+            log("Christmas Realm: no portal found in this server - trying again in 30 min")
+        end
+        return false
+    end
+    Session.WinterMissingSince = nil
+    State.WinterTryAt = os.time() + 120
+    saveState()
+    Status.Mode = "Travel"
+    setTask("Going to the Christmas Realm")
+    F.waitBeforeGoing(part.Position)
+    F.moveNear(part.Position, 8)
+    task.wait(1.5)
+    if Config.DryRun then
+        log("[dry run] would travel to the Christmas Realm")
+        return false
+    end
+    local ok, went = pcall(M.WorldTeleportClient.TeleportToRealm, "Fantasy", "Winter Realm")
+    if not (ok and went) then
+        Session.WinterRefused = (Session.WinterRefused or 0) + 1
+        log("Christmas Realm: the game refused the trip -", tostring(went))
+        if Session.WinterRefused >= 2 then
+            Session.WinterRefused = 0
+            State.WinterBlockedUntil = os.time() + 1800
+            saveState()
+            log("Christmas Realm: refused twice - trying again in 30 min")
+        end
+        return false
+    end
+    local t = os.clock()
+    while alive() and os.clock() - t < 40 do task.wait(1) end
+    return true
+end
+
+-- Back to the main realm (event over, another account here, or a hop: realm servers can't be
+-- picked, so a hop is a round trip through the main realm)
+function F.leaveWinter(why)
+    if os.time() < (tonumber(State.LeaveTryAt) or 0) then return end
+    State.LeaveTryAt = os.time() + 60
+    saveState()
+    Status.Mode = "Travel"
+    setTask("Leaving the Christmas Realm: " .. why)
+    log("leaving the Christmas Realm:", why)
+    if Config.DryRun then return end
+    local ok, went = false, nil
+    if M.WorldTeleportClient then ok, went = pcall(M.WorldTeleportClient.TeleportToRealm, "Main", "Main Realm") end
+    if not (ok and went) then pcall(function() TeleportService:Teleport(MAIN_PLACE, LocalPlayer) end) end
+    local t = os.clock()
+    while alive() and os.clock() - t < 40 do task.wait(1) end
+end
+
+-- Christmas event: story ("Hoofprints in the Snow") and minigames
+-- A round is played through the game's own minigame calls: start, begin, wait as long as a player
+-- would, finish with a look built from the free items every player owns. Tested: the tree pays
+-- 100 Bells + 6 points, the snowman 150 Bells + 10 points, and the story's minigame step counts it.
+-- Chilly Trail is really ridden: on a horse, along the trail's own path at a gallop (~45 studs/s,
+-- the server allows up to 150), claiming each ring as the horse passes through it. Tested: all 15
+-- rings, 48 s, grade S, 150 Bells + 10 points. Ice Fishing (real catches) is not automated, so the
+-- story stops there (task 16).
+
+local MINIGAMES = {
+    ChillyTrail = {
+        Label = "Chilly Trail",
+        Cooldown = 240,
+        Ride = true,
+        Speed = { 40, 48 }, -- studs per second along the trail
+    },
+    Decoration = {
+        Label = "Tree Decoration",
+        Cooldown = 240,
+        Play = { 30, 50 }, -- seconds spent "decorating"
+        Data = { Layout = { Lights = 1, Garland = 1, Ornaments = 11, Topper = 5 } }, -- the free tree set
+    },
+    SnowmanDecoration = {
+        Label = "Snowman Decoration",
+        Cooldown = 240,
+        Play = { 45, 70 },
+        Data = { Choices = { Hat = "Santa Hat", Eyes = "Black Eyes", Nose = "Carrot Nose", Arms = "Stick Arms",
+            Buttons = "Coal Buttons", Scarf = "Red Scarf" } }, -- the free snowman set
+    },
+}
+local MINIGAME_ORDER = { "SnowmanDecoration", "ChillyTrail", "Decoration" }
+
+function F.minigameReady(name)
+    State.MinigameNext = type(State.MinigameNext) == "table" and State.MinigameNext or {}
+    return os.time() >= (tonumber(State.MinigameNext[name]) or 0)
+end
+
+function F.minigameLater(name, seconds)
+    State.MinigameNext = type(State.MinigameNext) == "table" and State.MinigameNext or {}
+    State.MinigameNext[name] = os.time() + math.floor(seconds)
+    saveState()
+end
+
+function F.minigameStartPos(name)
+    local WOS = M.WinterOnboardingService
+    if not WOS then return nil end
+    local ok, s = pcall(WOS.GetMinigameStart, name)
+    if not ok or s == nil then return nil end
+    if typeof(s) == "Vector3" then return s end
+    if typeof(s) == "Instance" then
+        if s:IsA("BasePart") then return s.Position end
+        if s:IsA("Model") then return s:GetPivot().Position end
+    end
+    return nil
+end
+
+-- Get on a horse (bring a kept one out first). Returns the riding animal or nil.
+function F.mountHorse()
+    local MC, SHC = M.MinigameContext, M.SpawnHorsesClient
+    if not (MC and SHC) then return nil end
+    local ok, riding = pcall(MC.GetRidingAnimal)
+    if ok and riding then return riding end
+    F.bringOutHorse()
+    local okF, h = pcall(SHC.FindHorseToRide)
+    if not (okF and h) then return nil end
+    pcall(SHC.RideHorse, h, function() return alive() end)
+    local t = os.clock()
+    while alive() and os.clock() - t < 5 do
+        ok, riding = pcall(MC.GetRidingAnimal)
+        if ok and riding then return riding end
+        task.wait(0.3)
+    end
+    return nil
+end
+
+function F.dismount()
+    if M.MinigameContext then pcall(M.MinigameContext.Dismount) end
+end
+
+-- Chilly Trail: ride the trail's path through every ring, then finish (the server scores it from
+-- the rings it accepted and the time). Returns true if a round was played or tried.
+function F.rideTrail(name, mg)
+    local pos = F.minigameStartPos(name)
+    local trail = ReplicatedStorage.Storage.Assets:FindFirstChild("Events")
+    trail = trail and trail:FindFirstChild("Christmas")
+    trail = trail and trail:FindFirstChild("ChillyTrail")
+    local cps = trail and trail:FindFirstChild("Checkpoints")
+    local pathF = trail and trail:FindFirstChild("Path")
+    if not (pos and cps and pathF) then
+        F.minigameLater(name, 600)
+        return false
+    end
+    -- rings 1..N, then Finish; path points are Attachments named 1..n
+    local rings = {}
+    for i = 1, #cps:GetChildren() do
+        local m = cps:FindFirstChild(tostring(i)) or (i == #cps:GetChildren() and cps:FindFirstChild("Finish"))
+        local r = m and m:FindFirstChild("RaceRing")
+        if not r then break end
+        rings[i] = r.Position
+    end
+    local total = #rings - 1
+    local pts = {}
+    for i = 1, #pathF:GetChildren() do
+        local a = pathF:FindFirstChild(tostring(i))
+        if a and a:IsA("Attachment") then pts[#pts + 1] = a.WorldPosition end
+    end
+    if total < 1 or #pts < 2 then
+        F.minigameLater(name, 600)
+        return false
+    end
+    Status.Mode = "Event"
+    setTask("Minigame: " .. mg.Label)
+    F.waitBeforeGoing(pos)
+    if Config.DryRun then
+        F.moveNear(pos, 10)
+        log("[dry run] would ride", mg.Label, total, "rings")
+        F.minigameLater(name, mg.Cooldown)
+        return true
+    end
+    local riding = F.mountHorse()
+    if not riding or not riding.Model then
+        log("minigame", mg.Label, "needs a horse to ride - none could be mounted")
+        F.minigameLater(name, 300)
+        return false
+    end
+    local model = riding.Model
+    local root = PW.CurrentHorse and PW.CurrentHorse.Root
+    model:PivotTo(CFrame.new(pos + Vector3.new(8, 4, 0), pos))
+    task.wait(1.5)
+
+    local ok, started, cfg, left = pcall(F.invoke, "StartEventMinigame", name, nil)
+    if not (ok and started) then
+        log("minigame", mg.Label, "didn't start:", tostring(cfg), tostring(left))
+        F.minigameLater(name, tonumber(left) or 120)
+        return false
+    end
+    if type(cfg) == "table" and cfg.IsOnCooldown then
+        pcall(F.invoke, "CancelEventMinigame", name)
+        F.minigameLater(name, 60)
+        return false
+    end
+
+    local rp = RaycastParams.new()
+    rp.FilterType = Enum.RaycastFilterType.Exclude
+    rp.FilterDescendantsInstances = { workspace:FindFirstChild("Characters") or model, LocalPlayer.Character }
+    local bbCf, bbSize = model:GetBoundingBox()
+    local lift = model:GetPivot().Position.Y - (bbCf.Position.Y - bbSize.Y / 2) + 1
+    local speed = math.random(mg.Speed[1], mg.Speed[2])
+    local function groundY(p)
+        local hit = workspace:Raycast(Vector3.new(p.X, p.Y + 60, p.Z), Vector3.new(0, -200, 0), rp)
+        return hit and hit.Position.Y or p.Y
+    end
+    local function place(p, dir)
+        local flat = Vector3.new(dir.X, 0, dir.Z)
+        if flat.Magnitude < 0.01 then flat = Vector3.new(0, 0, -1) end
+        model:PivotTo(CFrame.lookAt(p, p + flat))
+        if root then root.AssemblyLinearVelocity = flat.Unit * speed end
+    end
+    local function abort(why, later)
+        if root then root.AssemblyLinearVelocity = Vector3.zero end
+        pcall(F.invoke, "CancelEventMinigame", name)
+        log("minigame", mg.Label, "dropped:", why)
+        F.minigameLater(name, later)
+        F.dismount()
+    end
+
+    place(Vector3.new(pts[1].X, groundY(pts[1]) + lift, pts[1].Z), pts[2] - pts[1])
+    task.wait(1)
+    local okB, begun = pcall(F.invoke, "BeginEventMinigame", name)
+    if not (okB and begun) then
+        abort("didn't begin", 120)
+        return true
+    end
+    task.wait((type(cfg) == "table" and tonumber(cfg.CountdownSeconds) or 3) + 0.4)
+
+    setTask(string.format("Minigame: %s (%d rings)", mg.Label, total))
+    local nextRing, pending, misses = 1, false, 0
+    local seg, segT = 1, 0
+    local t0 = os.clock()
+    local last = t0
+    local limit = (type(cfg) == "table" and tonumber(cfg.Duration) or 180) - 15
+    while seg < #pts do
+        if not alive() then return false end
+        if Session.HuntWake then
+            abort("a rare horse spawned", 30)
+            return false
+        end
+        if os.clock() - t0 > limit or misses > 3 then
+            abort("ran out of time or missed rings", 240)
+            return true
+        end
+        local now = os.clock()
+        local step = speed * math.min(now - last, 0.1)
+        last = now
+        while step > 0 and seg < #pts do
+            local segLen = (pts[seg + 1] - pts[seg]).Magnitude
+            local remain = segLen * (1 - segT)
+            if segLen <= 0 or step >= remain then
+                step = step - remain
+                seg = seg + 1
+                segT = 0
+            else
+                segT = segT + step / segLen
+                step = 0
+            end
+        end
+        local a, b = pts[seg], pts[math.min(seg + 1, #pts)]
+        local p = a:Lerp(b, segT)
+        local y = groundY(p) + lift
+        local ring = rings[nextRing]
+        if ring then
+            local hd = (Vector3.new(ring.X, 0, ring.Z) - Vector3.new(p.X, 0, p.Z)).Magnitude
+            if hd < 45 then -- rise toward the ring's middle, like the jump under it
+                y = y + (math.max(ring.Y - 3, y) - y) * (1 - hd / 45)
+            end
+            if hd < 9 and not pending and nextRing <= total then
+                pending = true
+                local idx = nextRing
+                task.spawn(function()
+                    local okC, res = pcall(F.invoke, "ChillyTrailCheckpointReached", idx)
+                    if okC and res == true then nextRing = idx + 1 else misses = misses + 1 end
+                    pending = false
+                end)
+            end
+        end
+        place(Vector3.new(p.X, y, p.Z), b - a)
+        RunService.Heartbeat:Wait()
+    end
+    if root then root.AssemblyLinearVelocity = Vector3.zero end
+    if nextRing <= total then
+        abort(string.format("only %d of %d rings counted", nextRing - 1, total), 240)
+        return true
+    end
+    task.wait(0.5)
+    local okF, done, result = pcall(F.invoke, "FinishEventMinigame", name, 0, nil)
+    local got = type(result) == "table" and tonumber(result.Currency) or 0
+    F.minigameLater(name, mg.Cooldown + math.random(5, 30))
+    State.MinigamesPlayed = (tonumber(State.MinigamesPlayed) or 0) + 1
+    saveState()
+    log("minigame", mg.Label, "->", tostring(okF and done), string.format("%.0f s", os.clock() - t0),
+        "grade", type(result) == "table" and tostring(result.Grade) or "?", "Bells +" .. tostring(got))
+    task.wait(1)
+    F.dismount()
+    return true
+end
+
+-- One round. Returns true if a round was played (or tried) so the main loop starts over.
+function F.playMinigame(name)
+    local mg = MINIGAMES[name]
+    if mg and mg.Ride then return F.rideTrail(name, mg) end
+    local pos = mg and F.minigameStartPos(name)
+    if not pos then
+        if mg then F.minigameLater(name, 300) end
+        return false
+    end
+    Status.Mode = "Event"
+    setTask("Minigame: " .. mg.Label)
+    F.waitBeforeGoing(pos)
+    F.moveNear(pos, 10)
+    if Config.DryRun then
+        log("[dry run] would play", mg.Label)
+        F.minigameLater(name, mg.Cooldown)
+        return true
+    end
+    task.wait(1.5)
+    local ok, started, cfg, left = pcall(F.invoke, "StartEventMinigame", name, nil)
+    if not (ok and started) then
+        log("minigame", mg.Label, "didn't start:", tostring(cfg), tostring(left))
+        F.minigameLater(name, tonumber(left) or 120)
+        return false
+    end
+    if type(cfg) == "table" and cfg.IsOnCooldown then
+        -- a round on cooldown pays nothing
+        pcall(F.invoke, "CancelEventMinigame", name)
+        F.minigameLater(name, 60)
+        return false
+    end
+    task.wait(1)
+    local okB, begun = pcall(F.invoke, "BeginEventMinigame", name)
+    if not (okB and begun) then
+        pcall(F.invoke, "CancelEventMinigame", name)
+        log("minigame", mg.Label, "didn't begin")
+        F.minigameLater(name, 120)
+        return true
+    end
+    local play = math.random(mg.Play[1], mg.Play[2])
+    local limit = type(cfg) == "table" and tonumber(cfg.Duration)
+    if limit then play = math.min(play, limit - 10) end
+    setTask(string.format("Minigame: %s (%d s)", mg.Label, play))
+    local t0 = os.clock()
+    while alive() and os.clock() - t0 < play do
+        if Session.HuntWake then
+            pcall(F.invoke, "CancelEventMinigame", name)
+            log("minigame", mg.Label, "dropped: a rare horse spawned")
+            F.minigameLater(name, 30)
+            return false
+        end
+        task.wait(0.5)
+    end
+    if not alive() then return false end
+    local okF, done, result = pcall(F.invoke, "FinishEventMinigame", name, 0, mg.Data)
+    local got = type(result) == "table" and tonumber(result.Currency) or 0
+    F.minigameLater(name, mg.Cooldown + math.random(5, 30))
+    State.MinigamesPlayed = (tonumber(State.MinigamesPlayed) or 0) + 1
+    saveState()
+    log("minigame", mg.Label, "->", tostring(okF and done), "Bells +" .. tostring(got))
+    return true
+end
+
+function F.minigameStep()
+    if not EventCfg.Minigames then return false end
+    for _, name in ipairs(MINIGAME_ORDER) do
+        if F.minigameReady(name) then return F.playMinigame(name) end
+    end
+    return false
+end
+
+function F.storyTask()
+    local WOS = M.WinterOnboardingService
+    if not WOS then return nil end
+    local ok, t = pcall(WOS.GetCurrentTask, PW)
+    if ok and type(t) == "table" then return t end
+    return nil
+end
+
+-- The "open the Event menu" step: the server tops the points up to the tier, claiming it moves the
+-- step on, then buying the shop item, then closing the menu (tested)
+function F.storyEventMenu(t, td)
+    local okA, amt = pcall(t.GetAmount, t)
+    amt = okA and tonumber(amt) or 0
+    if amt < 1 then
+        F.claimTier(tonumber(td.Tier) or 1)
+    elseif amt == 1 and td.ShopItem then
+        setTask("Event story: buying " .. tostring(td.ShopItem))
+        if Config.DryRun then
+            log("[dry run] would buy", td.ShopItem)
+        else
+            local ok, res = pcall(function() return M.ShopService:PurchaseEventItem(td.ShopItem, 1) end)
+            log("event story: bought", td.ShopItem, "->", tostring(ok and res))
+        end
+    elseif amt == 2 then
+        local ok, res = pcall(F.invoke, "WinterOnboardingEventMenu")
+        log("event story: event menu step ->", tostring(ok and res))
+    end
+    task.wait(2)
+end
+
+-- One story step. Talks, the spot step and the Event-menu step are sent here; the tree and snowman
+-- steps are done by minigameStep (the server counts any finished round); the rest wait for a player.
+function F.storyStep()
+    if not EventCfg.Story or os.clock() < (Session.NextStory or 0) then return false end
+    local WOS = M.WinterOnboardingService
+    local t = F.storyTask()
+    if not (WOS and t) then
+        Session.NextStory = os.clock() + 120 -- story finished, or not started yet
+        return false
+    end
+    local okT, kind = pcall(t.GetType, t)
+    local td = type(t.TaskData) == "table" and t.TaskData or {}
+    local okI, idx = pcall(WOS.GetProgressIndex, PW)
+    local label = string.format("Event story %s: %s", okI and tostring(idx) or "?", tostring(td.ShortDescription or kind))
+    if not okT then return false end
+
+    if kind == "SpeakWithStoryNPC" and not td.RequireWildMode then
+        local okP, pos = pcall(WOS.GetNpcPosition, td.NPC)
+        if not (okP and typeof(pos) == "Vector3") then
+            Session.NextStory = os.clock() + 30
+            return false
+        end
+        Status.Mode = "Event"
+        setTask(label)
+        F.waitBeforeGoing(pos)
+        F.moveNear(pos, 10)
+        if Config.DryRun then
+            log("[dry run] would", label)
+            Session.NextStory = os.clock() + 60
+            return true
+        end
+        task.wait(1.5)
+        local ok, res, msg = pcall(F.invoke, "WinterOnboardingDialogue", td.NPC)
+        log(label, "->", tostring(ok and res), msg and tostring(msg) or "")
+        Session.NextStory = os.clock() + ((ok and res) and 2 or 30)
+        task.wait(1)
+        return true
+    elseif kind == "SpotStoryNPC" then
+        local okP, pos = pcall(WOS.GetNpcPosition, td.GuideTo or td.NPC)
+        Status.Mode = "Event"
+        setTask(label)
+        if okP and typeof(pos) == "Vector3" then
+            F.waitBeforeGoing(pos)
+            F.moveNear(pos, 12)
+        end
+        if Config.DryRun then
+            log("[dry run] would", label)
+            Session.NextStory = os.clock() + 60
+            return true
+        end
+        task.wait(1.5)
+        local ok, res = pcall(F.invoke, "WinterOnboardingSpot", td.NPC)
+        log(label, "->", tostring(ok and res))
+        Session.NextStory = os.clock() + ((ok and res) and 2 or 30)
+        return true
+    elseif kind == "EventMenuTutorial" then
+        Status.Mode = "Event"
+        setTask(label)
+        F.storyEventMenu(t, td)
+        Session.NextStory = os.clock() + 3
+        return true
+    elseif kind == "PlayEventMinigame" and MINIGAMES[td.Minigame] then
+        Session.NextStory = os.clock() + 20
+        return false -- minigameStep plays it once its cooldown is up
+    end
+    -- Ice Fishing, the Wild Mode talk and the quest board need a player
+    if Session.StoryBlocked ~= label then
+        Session.StoryBlocked = label
+        log(label, "- not automated, the story waits here")
+    end
+    Session.NextStory = os.clock() + 300
+    return false
+end
+
+-- Event work for this loop: one story step or one minigame round
+function F.eventStep()
+    if not (F.inWinter() and F.eventActive()) then return false end
+    if F.storyStep() then return true end
+    return F.minigameStep()
+end
+
+-- Mutation hunt
+
+Session.RareFeed = {}
+task.spawn(function()
+    local ok, ev = pcall(function() return M.RemoteUtils.GetRemoteEvent("RareHorseLocations") end)
+    if ok and ev then
+        track(ev.OnClientEvent:Connect(function(list)
+            if type(list) == "table" then
+                Session.RareFeed = list
+                Session.RareFeedAt = os.clock()
+            end
+        end))
+    end
+end)
+
+function F.findHuntTarget()
+    if not HuntCfg.Enabled then return nil end
+    local folder = F.mobFolder()
+    local now = os.clock()
+    Session.HuntBlacklist = Session.HuntBlacklist or {}
+    local seen = {}
+    local best
+    if folder then
+        for _, part in ipairs(folder:GetChildren()) do
+            local ok, info = pcall(F.wildInfo, part)
+            if ok and info then
+                seen[info.id] = true
+                if info.wanted and not (HuntCfg.EventSpeciesOnly and not info.event)
+                    and not ((Session.HuntBlacklist[info.id] or 0) > now) then
+                    -- event species first
+                    if not best or (info.event and not best.event) then best = info end
+                end
+            end
+        end
+    end
+    if best then return best end
+    -- announced rare spawns that have not streamed in yet
+    for _, r in ipairs(Session.RareFeed or {}) do
+        if type(r) == "table" and r.Id ~= nil and typeof(r.Position) == "Vector3" and not seen[r.Id]
+            and WANTED[tostring(r.Mutation):lower()] and not ((Session.HuntBlacklist[r.Id] or 0) > now) then
+            return { feed = r, id = r.Id, wanted = tostring(r.Mutation) }
+        end
+    end
+    return nil
+end
+
+function F.onCatch(info, slot, lasso)
+    local mutation = info.wanted or tostring(info.rare)
+    local entry = { species = info.species, mutation = mutation, event = info.event, at = os.time(), slot = slot.Name }
+    table.insert(State.Caught, entry)
+    State.Protected[slot.Name] = true
+    if info.event and Config.PrivateAfterEventCatch then State.GoPrivate = true end
+    saveState()
+    log("CAUGHT", mutation, info.species, "with", lasso)
+    webhook(
+        string.format("Caught a %s %s!", mutation, info.species),
+        string.format("**%s** caught a **%s** mutation **%s**%s.", LocalPlayer.Name, mutation, info.species,
+            info.event and " (event species)" or ""),
+        info.event and 0xFACC15 or 0xB792FF,
+        {
+            { name = "Species", value = info.species, inline = true },
+            { name = "Mutation", value = mutation, inline = true },
+            { name = "Event species", value = info.event and "Yes" or "No", inline = true },
+            { name = "Lasso used", value = lasso, inline = true },
+            { name = "Lassos left", value = string.format("Rainbow %d, Master %d, Event %d",
+                F.itemCount("RainbowLasso"), F.itemCount("MasterLasso"), F.eventLassoCount()), inline = false },
+            { name = "Server", value = F.inPrivate() and "Private" or "Public", inline = true },
+        })
+end
+
+function F.huntStep()
+    local target = F.findHuntTarget()
+    if not target then return false end
+    Session.HuntBlacklist = Session.HuntBlacklist or {}
+    Status.Mode = "Hunting"
+    if target.feed then
+        -- go where the server says it is and let it stream in
+        setTask("Going to a " .. target.wanted .. " spawn")
+        F.waitBeforeGoing(target.feed.Position)
+        F.moveNear(target.feed.Position, 20)
+        local t = os.clock()
+        local found
+        while alive() and os.clock() - t < 6 and not found do
+            task.wait(0.3)
+            local folder = F.mobFolder()
+            for _, part in ipairs(folder and folder:GetChildren() or {}) do
+                if part:GetAttribute("ID") == target.feed.Id
+                    or (part:IsA("BasePart") and part:GetAttribute("RareMutation")
+                        and (part.Position - target.feed.Position).Magnitude < 60) then
+                    local ok, info = pcall(F.wildInfo, part)
+                    if ok and info then found = info break end
+                end
+            end
+        end
+        if not found then
+            Session.HuntBlacklist[target.id] = os.clock() + 30
+            return true
+        end
+        target = found
+        if HuntCfg.EventSpeciesOnly and not target.event then
+            Session.HuntBlacklist[target.id] = os.clock() + 600
+            return true
+        end
+    end
+    local lasso = F.huntLasso(target.species)
+    if not lasso then
+        setTask(string.format("%s %s spawned but no lasso can tame it", target.wanted, target.species))
+        Session.HuntBlacklist[target.id] = os.clock() + 120
+        if not Session.NoLassoWarned then
+            Session.NoLassoWarned = true
+            webhook("Missed a mutation (no lasso)", string.format("A %s %s spawned but this account has no lasso that can tame it.",
+                target.wanted, target.species), 0xF43F5E)
+        end
+        return true
+    end
+    setTask(string.format("Catching %s %s with %s", target.wanted, target.species, lasso))
+    local res, slot, used = F.tame(target, lasso, function(i) return F.huntLasso(i.species) end, 170)
+    if res == "ok" and slot then
+        local r = F.root()
+        Session.LastTame = { t = os.clock(), pos = r and r.Position or target.part.Position }
+        F.closeTamePopup()
+        F.onCatch(target, slot, used or lasso)
+    else
+        log("hunt tame failed:", res)
+        Session.HuntBlacklist[target.id] = os.clock() + ((res == "the horse disappeared") and 600 or 20)
+    end
+    return true
+end
+
+-- Servers: keep accounts apart, hop, private server
+
+function F.accountIndex(name)
+    for i, n in ipairs(type(Config.Accounts) == "table" and Config.Accounts or {}) do
+        if tostring(n):lower() == tostring(name):lower() then return i end
+    end
+    return nil
+end
+
+-- Another configured account in this public server that ranks above us (earlier in the list)
+function F.sharedWith()
+    if F.inPrivate() then return nil end
+    local mine = F.accountIndex(LocalPlayer.Name)
+    if not mine then return nil end
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer then
+            local i = F.accountIndex(p.Name)
+            if i and i < mine then return p.Name end
+        end
+    end
+    return nil
+end
+
+function F.fetchServers(placeId)
+    local url = ("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=100&excludeFullGames=true"):format(placeId)
+    for attempt = 1, 3 do
+        local body, status
+        if httpRequest then
+            local ok, res = pcall(httpRequest, { Url = url, Method = "GET" })
+            if ok and type(res) == "table" then
+                status = res.StatusCode
+                if res.StatusCode == 200 or res.Success == true then body = res.Body end
+            end
+        end
+        if not body and status ~= 429 then pcall(function() body = game:HttpGet(url) end) end
+        if type(body) == "string" then
+            local ok, data = pcall(function() return HttpService:JSONDecode(body) end)
+            if ok and type(data) == "table" and type(data.data) == "table" then return data.data end
+        end
+        if attempt < 3 then task.wait(4 * attempt) end
+    end
+    return nil
+end
+
+-- Hop to another public server. Each account takes a different pick from the same list so accounts
+-- that hop together don't land together; joined servers are remembered for 30 minutes.
+function F.hop(why)
+    if F.inPrivate() then return false end
+    if os.time() - (tonumber(State.LastHop) or 0) < 45 then return false end
+    local now = os.time()
+    for id, t in pairs(State.RecentServers) do
+        if now - (tonumber(t) or 0) > 1800 then State.RecentServers[id] = nil end
+    end
+    State.RecentServers[game.JobId] = now
+    State.LastHop = now
+    saveState()
+    setTask("Server hop: " .. why)
+    local servers = F.fetchServers(game.PlaceId)
+    if not servers then return false end
+    local list = {}
+    for _, s in ipairs(servers) do
+        local playing, cap = tonumber(s.playing), tonumber(s.maxPlayers)
+        if type(s.id) == "string" and s.id ~= game.JobId and not State.RecentServers[s.id]
+            and playing and cap and playing < cap - 1 then
+            table.insert(list, s)
+        end
+    end
+    if #list == 0 then return false end
+    table.sort(list, function(a, b) return tonumber(a.playing) < tonumber(b.playing) end)
+    local pick = list[((F.accountIndex(LocalPlayer.Name) or math.random(1, 5)) - 1) % #list + 1]
+    State.RecentServers[pick.id] = now
+    saveState()
+    log("server hop ->", pick.id, "players", pick.playing, "(" .. why .. ")")
+    if Config.DryRun then return false end
+    pcall(function() TeleportService:TeleportToPlaceInstance(game.PlaceId, pick.id, LocalPlayer) end)
+    local t0 = os.clock()
+    while alive() and os.clock() - t0 < 40 do task.wait(1) end
+    return false
+end
+
+-- Private server: the game's AFK move (see PRIVATE_HELPER above)
+-- The Market Realm can be visited now and hasn't been yet
+function F.marketVisitDue()
+    if not Config.AutoUnlockMarket or F.marketVisited() or not M.PlaceTypeService then return false end
+    local ok, unlocked = pcall(M.PlaceTypeService.IsGuideUnlocked, PD, "Market")
+    return ok and unlocked == true
+end
+
+-- Should this account be in a private server right now? Not while a realm trip is due: the game
+-- refuses realm teleports from private servers.
+function F.wantPrivate()
+    if Config.PrivateServer == false then return false end
+    local byCatch = State.GoPrivate and Config.PrivateAfterEventCatch
+    local byTutorial = Config.PrivateAfterTutorial and F.tutorialDone()
+    if not (byCatch or byTutorial) then return false end
+    if F.marketVisitDue() then return false end
+    if not F.inWinter() and F.wantWinter() then return false end
+    return true
+end
+
+-- Private -> public main realm, for a realm trip. ensurePrivate brings it back afterwards.
+function F.leavePrivate(why)
+    if not F.inPrivate() then return false end
+    if os.time() < (tonumber(State.LeavePrivateAt) or 0) then return false end
+    State.LeavePrivateAt = os.time() + 90
+    State.PrivateTriedJob = nil -- landing in a public server now is on purpose, not a bounce
+    saveState()
+    Status.Mode = "Travel"
+    setTask("Leaving the private server: " .. why)
+    log("leaving the private server:", why)
+    if Config.DryRun then return false end
+    pcall(function() TeleportService:Teleport(MAIN_PLACE, LocalPlayer) end)
+    local t0 = os.clock()
+    while alive() and os.clock() - t0 < 30 do task.wait(1) end
+    return true
+end
+
+function F.ensurePrivate()
+    if not F.wantPrivate() then return end
+    if F.inPrivate() then
+        if State.PrivateFails or State.PrivateBounces then
+            State.PrivateFails = nil
+            State.PrivateBounces = nil
+            saveState()
+        end
+        return
+    end
+    if os.time() < (tonumber(State.PrivateRetryAt) or 0) then return end
+    local AFK = ReplicatedStorage:FindFirstChild("AFKEvent")
+    if not (AFK and AFK:IsA("RemoteEvent")) then return end
+    -- landed back in a public server soon after an attempt from another server = bounced back
+    if State.PrivateTriedJob and State.PrivateTriedJob ~= game.JobId
+        and os.time() - (tonumber(State.PrivateTriedAt) or 0) < 300 then
+        State.PrivateFails = (tonumber(State.PrivateFails) or 0) + 1
+    end
+    if (tonumber(State.PrivateFails) or 0) >= 3 then
+        State.PrivateFails = 0
+        State.PrivateRetryAt = os.time() + 600
+        State.PrivateBounces = (tonumber(State.PrivateBounces) or 0) + 3
+        saveState()
+        log("private server: bounced back 3 times - put this script in your executor's autoexec folder. Retrying in 10 min")
+        return
+    end
+    State.PrivateTriedAt = os.time()
+    State.PrivateTriedJob = game.JobId
+    State.PrivateRetryAt = os.time() + 300
+    saveState()
+    setTask("Moving to a private server")
+    log(string.format("private server: asking for the AFK move (sent back %d time(s) so far)",
+        (tonumber(State.PrivateFails) or 0) + (tonumber(State.PrivateBounces) or 0)))
+    Status.Mode = "Private"
+    if Config.DryRun then
+        log("[dry run] would fire AFKEvent")
+        return
+    end
+    pcall(AFK.FireServer, AFK)
+    local t0 = os.clock()
+    while alive() and os.clock() - t0 < 30 do task.wait(1) end
+end
+
+-- Main loop
+
+RejoinHandler = function()
+    saveState()
+end
+
+-- Wake the main loop the moment a rare horse appears
+do
+    local folder = F.mobFolder()
+    if folder then
+        track(folder.ChildAdded:Connect(function(part)
+            task.defer(function()
+                if part.Parent and part:GetAttribute("RareMutation") then Session.HuntWake = true end
+            end)
+        end))
+    end
+end
+
+track(Players.PlayerAdded:Connect(function(p)
+    if F.accountIndex(p.Name) then Session.CheckShare = true end
+end))
+
+task.spawn(function()
+    while alive() do
+        pcall(F.refreshStatus)
+        task.wait(2)
+    end
+end)
+
+Session.Started = true
+Session.EnteredServer = os.clock()
+log("started", Config.DryRun and "(dry run)" or "", "place", game.PlaceId, F.inPrivate() and "private" or "public")
+if F.inPrivate() and State.GoPrivate then
+    webhook("Moved to a private server", "Continuing in a private server after an event-species catch.", 0x34D399)
+end
+
+-- Market Realm reached: that completes the unlock mission. Claim it, then go back to the main realm
+if game.PlaceId == MARKET_PLACE then
+    State.MarketVisitedAt = os.time()
+    saveState()
+    setTask("Market Realm visited - going back")
+    task.wait(8)
+    pcall(F.claimAll)
+    if not Config.DryRun then
+        local ok = M.WorldTeleportClient and pcall(M.WorldTeleportClient.TeleportToRealm, "Main", "Main Realm")
+        if not ok then pcall(function() TeleportService:Teleport(MAIN_PLACE, LocalPlayer) end) end
+    end
+end
+
+while alive() do
+    local ok, err = pcall(function()
+        local worked = false
+        local inWinter = F.inWinter()
+        if game.PlaceId ~= MAIN_PLACE and not inWinter then
+            Status.Mode = "Travel"
+            setTask("Going back to the main realm")
+            if not Config.DryRun and os.clock() > (Session.NextTravel or 0) then
+                Session.NextTravel = os.clock() + 60
+                local okT = M.WorldTeleportClient and pcall(M.WorldTeleportClient.TeleportToRealm, "Main", "Main Realm")
+                if not okT then pcall(function() TeleportService:Teleport(MAIN_PLACE, LocalPlayer) end) end
+            end
+            return
+        end
+        if inWinter and not F.wantWinter() then
+            F.leaveWinter(F.needFarm() and "farming coins and Rainbow Lassos first (main realm)"
+                or (EventCfg.StayInRealm and "the event is over or turned off" or "event lassos done"))
+            return
+        end
+
+        if F.skipTutorial() then return end
+        if not F.tutorialDone() then
+            setTask("Tutorial not finished (AutoSkipTutorial is off)")
+        end
+
+        -- another configured account ranked above us is here: leave
+        if Session.CheckShare or os.clock() - (Session.LastShareCheck or 0) > 30 then
+            Session.CheckShare = false
+            Session.LastShareCheck = os.clock()
+            local other = F.sharedWith()
+            if other then
+                if inWinter then
+                    F.leaveWinter(other .. " is in this server")
+                else
+                    F.hop(other .. " is in this server")
+                end
+                return
+            end
+        end
+
+        F.ensurePrivate()
+
+        Session.HuntWake = false
+        if F.huntStep() then return end
+
+        F.claimAll()
+        F.buyRainbows()
+        F.claimEventTrack()
+        F.buyEventLassos()
+        F.marketStep()
+        if not inWinter and F.wantWinter() then
+            if F.inPrivate() then
+                F.leavePrivate("going to the Christmas Realm (not allowed from a private server)")
+                return
+            end
+            if F.goWinter() then return end
+        end
+        -- Christmas Realm: event story steps and minigame rounds (Bells -> Snow Lassos, points -> track)
+        if inWinter and F.eventStep() then return end
+
+        local farming = F.needFarm()
+        if farming then
+            Status.Mode = "Farming"
+            worked = F.farmStep()
+            if worked then return end
+        else
+            -- Christmas Realm: work towards the event lassos between spawns
+            if inWinter and F.presentStep() then return end
+            -- Lassos ready: wait in this server for a mutation spawn
+            Status.Mode = F.inPrivate() and "Private" or "AFK"
+            local rb = F.itemCount("RainbowLasso")
+            setTask(string.format("Waiting for a mutation spawn  (Rainbow %d, Event %d, Master %d)", rb,
+                F.eventLassoCount(), F.itemCount("MasterLasso")))
+        end
+        if not farming and tostring(HuntCfg.Mode):lower() == "hop" and not F.inPrivate()
+            and os.clock() - Session.EnteredServer > (tonumber(HuntCfg.HopEveryMinutes) or 6) * 60 then
+            if inWinter then
+                F.leaveWinter("no mutation spawn here")
+            else
+                F.hop("no mutation spawn here")
+            end
+            Session.EnteredServer = os.clock()
+        end
+        local t = os.clock()
+        while alive() and os.clock() - t < 3 and not Session.HuntWake do task.wait(0.25) end
+    end)
+    if not ok then
+        log("loop error:", err)
+        task.wait(2)
+    end
+    task.wait(0.3)
+end
