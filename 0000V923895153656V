@@ -1,4 +1,4 @@
--- asdd
+-- Ok
 local PRIVATE_HELPER = [==[
 if game.GameId ~= 0 and game.GameId ~= 5422546686 then return end
 local g = (getgenv and getgenv()) or _G
@@ -136,6 +136,7 @@ local DEFAULTS = {
     PrivateAfterTutorial = true,
     PrivateAfterEventCatch = true,
     Webhook = { Enabled = true, URL = "", Mention = "" },
+    Tracker = { Enabled = true, URL = "https://hl-stats.horselife-tracker.workers.dev", Key = "uRFUoC8wMLFFkJ--KmnPSs9hLh4yOrab", Label = "" },
     ScriptURL = "",
     ScriptFile = "HorseLifeHunter.lua",
     CloseGameUI = true,
@@ -512,6 +513,28 @@ State.RecentServers = type(State.RecentServers) == "table" and State.RecentServe
 State.Breeders = type(State.Breeders) == "table" and State.Breeders or {}
 State.FarmTamed = type(State.FarmTamed) == "table" and State.FarmTamed or {}
 
+-- Web requests are sent from one thread started here, before this thread drops to identity 2 further
+-- down: on some executors request() needs the higher identity. webSend queues one; job.done/ok/res fill in
+local WebQueue = {}
+local function webSend(req)
+    local job = { req = req }
+    if httpRequest then table.insert(WebQueue, job) else job.done = true end
+    return job
+end
+task.spawn(function()
+    while alive() do
+        local job = table.remove(WebQueue, 1)
+        if job then
+            task.spawn(function()
+                local ok, res = pcall(httpRequest, job.req)
+                job.ok, job.res, job.done = ok, res, true
+            end)
+        else
+            task.wait(0.25)
+        end
+    end
+end)
+
 local function webhook(title, description, color, fields)
     local W = Config.Webhook
     if not (type(W) == "table" and W.Enabled and type(W.URL) == "string" and W.URL:find("^https?://")) then return end
@@ -530,14 +553,12 @@ local function webhook(title, description, color, fields)
         } },
     }
     if type(W.Mention) == "string" and W.Mention ~= "" then body.content = W.Mention end
-    task.spawn(function()
-        pcall(httpRequest, {
-            Url = W.URL,
-            Method = "POST",
-            Headers = { ["Content-Type"] = "application/json" },
-            Body = HttpService:JSONEncode(body),
-        })
-    end)
+    webSend({
+        Url = W.URL,
+        Method = "POST",
+        Headers = { ["Content-Type"] = "application/json" },
+        Body = HttpService:JSONEncode(body),
+    })
 end
 
 -- Re-run after teleports, rejoin on disconnect, anti-AFK, performance
@@ -594,10 +615,13 @@ end
 
 -- Auto rejoin. Connected before any game code runs (afterwards this thread may lack the capability)
 local RejoinHandler = nil
-if Config.AutoRejoin then
+local KickHandler = nil -- set by the stat tracker: reports the kick message
+do
     local rejoining = false
     track(GuiService.ErrorMessageChanged:Connect(function(msg)
-        if not alive() or rejoining or msg == nil or msg == "" then return end
+        if not alive() or msg == nil or msg == "" then return end
+        if KickHandler then pcall(KickHandler, msg) end
+        if not Config.AutoRejoin or rejoining then return end
         rejoining = true
         task.delay(6, function()
             if RejoinHandler then pcall(RejoinHandler) end
@@ -1333,22 +1357,34 @@ function F.hotbarSlotOf(name)
     return nil
 end
 
+-- Right after buying, the lasso can take several seconds to reach the backpack (busy servers, VPS):
+-- keep trying for ~15 s instead of failing the first look
 function F.equip(name)
-    local char = LocalPlayer.Character
-    local hum = char and char:FindFirstChildOfClass("Humanoid")
-    if not hum then return false end
-    local held = char:FindFirstChildOfClass("Tool")
-    if held and held.Name == name then return true end
-    if not F.hotbarSlotOf(name) then
-        pcall(F.invoke, "SetHotbarRemote", "3", name)
-    end
-    local tool = LocalPlayer.Backpack:WaitForChild(name, 4) or char:FindFirstChild(name)
-    if not tool then return false end
-    if tool.Parent ~= char then
-        pcall(function() hum:EquipTool(tool) end)
-        task.wait(0.6)
-    end
-    return tool.Parent == char
+    local t0 = os.clock()
+    repeat
+        local char = LocalPlayer.Character
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        if not hum then return false end
+        local held = char:FindFirstChildOfClass("Tool")
+        if held and held.Name == name then return true end
+        if not F.hotbarSlotOf(name) then
+            pcall(F.invoke, "SetHotbarRemote", "3", name)
+        end
+        local bp = LocalPlayer:FindFirstChildOfClass("Backpack")
+        local tool = (bp and bp:WaitForChild(name, 4)) or char:FindFirstChild(name)
+        if tool then
+            if tool.Parent ~= char then
+                pcall(function() hum:EquipTool(tool) end)
+                local te = os.clock()
+                while tool.Parent ~= char and os.clock() - te < 2 do task.wait(0.2) end
+            end
+            if tool.Parent == char then return true end
+        end
+        -- none owned at all (not just slow to arrive): give up early
+        if os.clock() - t0 > 5 and F.itemCount(name) <= 0 then return false end
+        task.wait(1)
+    until not alive() or os.clock() - t0 > 15
+    return false
 end
 
 function F.moveNear(pos, dist)
@@ -3198,6 +3234,195 @@ task.spawn(function()
         task.wait(2)
     end
 end)
+
+-- Stat tracker: reports this account to the dashboard (HorseLifeTracker, SCRIPT-SPEC.md). Sends at start,
+-- when the phase/server/lassos change (and stay changed 20 s), right away on a catch or kick, and every 15 min
+do
+    local T = type(Config.Tracker) == "table" and Config.Tracker or {}
+    -- URL and Key are built in (DEFAULTS.Tracker); a config only needs them to point somewhere else
+    local base = tostring((T.URL ~= nil and T.URL ~= "") and T.URL or DEFAULTS.Tracker.URL):gsub("%s", ""):gsub("/+$", "")
+    local key = tostring((T.Key ~= nil and T.Key ~= "") and T.Key or DEFAULTS.Tracker.Key)
+    if T.Enabled ~= false and base:find("^https?://") and key ~= "" and httpRequest then
+        local ingest = base:find("/api/ingest$") and base or (base .. "/api/ingest")
+        local okE, exName = pcall(function() return identifyexecutor() end)
+        exName = (okE and exName) and tostring(exName) or "unknown"
+        local platform = (type(WService) == "table" or type(wservice) == "table") and "wsrb"
+            or (type(zp) == "table" and "zeropoint") or exName:lower()
+        local label = (type(T.Label) == "string" and T.Label ~= "") and T.Label or nil
+
+        local function starts(s, p) return s:sub(1, #p) == p end
+        local function check(fn)
+            local ok, v = pcall(fn)
+            return ok and v
+        end
+        local function realm()
+            if game.PlaceId == MARKET_PLACE then return "market" end
+            if check(F.inWinter) then return "event" end
+            if game.PlaceId == MAIN_PLACE then return "main" end
+            return "other"
+        end
+        local function activity()
+            local t, m = tostring(Status.Task), tostring(Status.Mode)
+            if game.PlaceId == MARKET_PLACE or t:find("Market Realm", 1, true) or t:find("journey", 1, true)
+                or t:find("Claiming a foal", 1, true) then return "market" end
+            local okT, done = pcall(F.tutorialDone)
+            if m ~= "Starting" and okT and done == false then return "tutorial" end
+            if m == "Hunting" or starts(t, "Catching ") or starts(t, "Going to a ") then return "hunting" end
+            if starts(t, "Waiting for a mutation spawn") then return "waiting" end
+            if m == "Travel" or starts(t, "Server hop") or starts(t, "Leaving") or starts(t, "Moving to a private")
+                or starts(t, "Going back") then return "travel" end
+            if m == "Event" or check(F.inWinter) then return "event" end
+            if m == "Farming" or starts(t, "Farming") or starts(t, "Buying Rainbow Lassos") then return "farming" end
+            if m == "Starting" or starts(t, "Waiting for the game") or starts(t, "Waiting for player data")
+                or starts(t, "Starting the game client") then return "loading" end
+            return "other"
+        end
+        local function lassoCounts()
+            local out, list = {}, {}
+            for name in pairs(LASSOS) do
+                local n = tonumber(F.itemCount(name)) or 0
+                if n > 0 then
+                    out[name] = n
+                    list[#list + 1] = name .. "=" .. n
+                end
+            end
+            table.sort(list)
+            return out, table.concat(list, ",")
+        end
+        -- what the dashboard cares about; nil while travelling/loading (those pass in seconds)
+        local function signature(act, lassoText)
+            if act == "travel" or act == "loading" then return nil end
+            if act == "hunting" then act = "waiting" end -- a spawn appearing isn't news, the catch is
+            return table.concat({ act, check(F.inPrivate) and "private" or "public", realm(),
+                act == "farming" and "" or lassoText }, "|")
+        end
+        local function currentSig()
+            local ok, sig = pcall(function()
+                local _, lassoText = lassoCounts()
+                return signature(activity(), lassoText)
+            end)
+            return ok and sig or nil
+        end
+
+        local confirmed = math.clamp(tonumber(State.TrackCatches) or 0, 0, #State.Caught)
+        local function build(kicked)
+            local act = activity()
+            local lassos, lassoText = lassoCounts()
+            local body = {
+                k = key,
+                uid = LocalPlayer.UserId,
+                name = LocalPlayer.Name,
+                display = LocalPlayer.DisplayName,
+                label = label,
+                platform = platform,
+                executor = exName,
+                server = check(F.inPrivate) and "private" or "public",
+                realm = realm(),
+                players = #Players:GetPlayers(),
+                activity = act,
+                task = tostring(Status.Task):sub(1, 160),
+                mode = tostring(Status.Mode),
+                coins = tonumber(check(F.coins)) or 0,
+                bells = tonumber(check(F.bells)) or 0,
+                lassos = lassos,
+                catches = {},
+                kicked = kicked,
+            }
+            local first = math.min(confirmed, #State.Caught)
+            local last = math.min(#State.Caught, first + 50)
+            for i = first + 1, last do
+                local c = State.Caught[i]
+                if type(c) == "table" then
+                    table.insert(body.catches, {
+                        id = tostring(c.at) .. ":" .. tostring(c.slot),
+                        species = c.species ~= nil and tostring(c.species) or nil,
+                        mutation = c.mutation ~= nil and tostring(c.mutation) or nil,
+                        event = c.event == true,
+                        at = tonumber(c.at),
+                    })
+                end
+            end
+            return body, signature(act, lassoText), last
+        end
+
+        local retryAt = 0
+        local function send(kicked)
+            local okB, body, sig, last = pcall(build, kicked)
+            if not okB then return false end
+            local job = webSend({
+                Url = ingest,
+                Method = "POST",
+                Headers = { ["Content-Type"] = "application/json" },
+                Body = HttpService:JSONEncode(body),
+            })
+            local t0 = os.clock()
+            while not job.done and os.clock() - t0 < 130 do task.wait(0.25) end
+            local res = job.res
+            local good = job.ok and type(res) == "table" and res.StatusCode == 200
+            if good then
+                local okJ, answer = pcall(function() return HttpService:JSONDecode(tostring(res.Body)) end)
+                good = okJ and type(answer) == "table" and answer.ok == true
+            end
+            if not good then
+                retryAt = os.clock() + 30
+                if not Session.TrackerWarned then
+                    Session.TrackerWarned = true
+                    local why = (job.ok and type(res) == "table") and ("HTTP " .. tostring(res.StatusCode)) or tostring(res)
+                    if type(res) == "table" and res.StatusCode == 401 then why = "wrong Tracker Key" end
+                    log("stat tracker: send failed (" .. why .. ") - will keep trying")
+                end
+                return false
+            end
+            confirmed = math.max(confirmed, last)
+            State.TrackCatches = confirmed
+            State.TrackAt = os.time()
+            if sig then State.TrackSig = sig end
+            saveState()
+            return true
+        end
+
+        -- kicks: send at once, before AutoRejoin teleports 6 s later. Failed teleports aren't kicks
+        local lastKick, lastKickAt = nil, 0
+        KickHandler = function(msg)
+            msg = tostring(msg)
+            if msg:lower():find("teleport", 1, true) then return end
+            if msg == lastKick and os.clock() - lastKickAt < 60 then return end
+            lastKick, lastKickAt = msg, os.clock()
+            task.spawn(send, msg:sub(1, 200))
+        end
+
+        task.spawn(function()
+            -- a random delay so many accounts starting together don't all send in the same second
+            task.wait(Random.new():NextNumber(3, 20))
+            local sig0 = currentSig()
+            if (sig0 and sig0 ~= State.TrackSig) or #State.Caught > confirmed
+                or os.time() - (tonumber(State.TrackAt) or 0) >= 900 then
+                send()
+            end
+            local pendingSig, pendingSince, lastPhase = nil, 0, -math.huge
+            while alive() do
+                task.wait(5)
+                if os.clock() >= retryAt then
+                    local sig = currentSig()
+                    if #State.Caught > confirmed then
+                        send() -- a new catch: right away
+                    elseif sig and sig ~= State.TrackSig then
+                        if sig ~= pendingSig then pendingSig, pendingSince = sig, os.clock() end
+                        if os.clock() - pendingSince >= 20 and os.clock() - lastPhase >= 90 then
+                            lastPhase = os.clock()
+                            send()
+                        end
+                    elseif os.time() - (tonumber(State.TrackAt) or 0) >= 900 then
+                        send() -- heartbeat: the dashboard shows Offline after 35 min without one
+                    end
+                    if not sig or sig == State.TrackSig then pendingSig = nil end
+                end
+            end
+        end)
+    elseif T.Enabled ~= false and (base ~= "" or key ~= "") then
+        log("stat tracker off: set both Tracker URL (https://...) and Key")
+    end
+end
 
 Session.Started = true
 Session.EnteredServer = os.clock()
