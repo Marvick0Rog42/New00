@@ -817,6 +817,51 @@ do
     end
     step(#missing == 0 and "all game modules loaded" or ("missing modules: " .. table.concat(missing, ", ")))
 end
+
+-- Some executors (Potassium/wservice) don't implement ReflectionService:GetEventsOfClass. The game's HUDGui
+-- calls it while starting and dies, so lassos get no "Equipped/Activated" handler and taming never starts
+-- ("No interface handler found for Equipped on RainbowLasso"). Answer that call ourselves, then start a fresh
+-- copy of HUDGui if the game's copy failed.
+do
+    local okH, hudErr = pcall(Sonar, "HUDGui")
+    if not okH and hookmetamethod and getnamecallmethod and not GENV.__HLReflectHook then
+        local okRS, RS = pcall(function() return game:GetService("ReflectionService") end)
+        if okRS and RS then
+            GENV.__HLReflectHook = true
+            local toolEvents = {}
+            for _, n in ipairs({ "Equipped", "Unequipped", "Activated", "Deactivated" }) do
+                toolEvents[#toolEvents + 1] = { Name = n }
+            end
+            local orig
+            orig = hookmetamethod(game, "__namecall", function(self, ...)
+                if self == RS and getnamecallmethod() == "GetEventsOfClass" then
+                    local okO, res = pcall(orig, self, ...)
+                    if okO and type(res) == "table" then return res end
+                    return toolEvents
+                end
+                return orig(self, ...)
+            end)
+        end
+        local okF, errF = pcall(function()
+            local src = ReplicatedStorage:FindFirstChild("_replicationFolder")
+            src = src and src:FindFirstChild("HUDGui")
+            assert(src, "HUDGui module not found")
+            local copy = src:Clone()
+            copy.Name = "HUDGui_HL"
+            copy.Parent = src.Parent
+            local done, rerr = false, nil
+            task.spawn(function()
+                local okR, e = pcall(require, copy)
+                if not okR then rerr = e end
+                done = true
+            end)
+            local tq = os.clock()
+            while not done and os.clock() - tq < 20 do task.wait(0.25) end
+            if rerr then error(rerr) end
+        end)
+        step("HUD failed to start (" .. tostring(hudErr):sub(1, 60) .. ") - restarted it:", okF and "ok" or tostring(errF))
+    end
+end
 if not (M.RemoteUtils and M.AnimalDataService and M.ItemDataService and M.ShopService and M.TameUtils) then
     step("required modules missing - rejoining")
     setTask("Game modules did not load - rejoining")
