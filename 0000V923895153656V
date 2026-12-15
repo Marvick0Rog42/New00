@@ -1,3 +1,4 @@
+-- asdd
 local PRIVATE_HELPER = [==[
 if game.GameId ~= 0 and game.GameId ~= 5422546686 then return end
 local g = (getgenv and getgenv()) or _G
@@ -192,6 +193,11 @@ do
 end
 local ZP = (type(zp) == "table") and zp or nil
 
+-- W Service (wsrb.org) Universal folders: the game's own client starts first, then this script, on every
+-- join; there is no screen; getgenv() starts empty in every server; WService.track shows stats per account.
+local WS = (type(WService) == "table" and WService) or (type(wservice) == "table" and wservice) or nil
+local IS_WSERVICE = WS ~= nil
+
 -- ReplicatedStorage has two children called "Sonar": the game's module loader (a ModuleScript) and a
 -- Folder holding a spare copy. Roblox normally lists the ModuleScript first, but on ZeroPoint the Folder
 -- comes first, so ReplicatedStorage:WaitForChild("Sonar") - used by the game's own client too - gets the
@@ -238,9 +244,14 @@ for i, name in ipairs(MUTATION_ROWS) do
     Status.Rows[i] = { name = name, state = WANTED[name:lower()] and "Watching" or "Off", good = false }
 end
 
+local lastWsTask = 0
 local function setTask(text)
     text = tostring(text)
     if ZP and text ~= Status.Task and type(ZP.status) == "function" then pcall(ZP.status, text) end
+    if WS and text ~= Status.Task and type(WS.track) == "function" and os.clock() - lastWsTask > 5 then
+        lastWsTask = os.clock()
+        pcall(WS.track, { Task = text:sub(1, 64) })
+    end
     Status.Task = text
 end
 
@@ -465,7 +476,7 @@ local function buildStatusUI()
     end
 end
 
-if Config.ShowStatusUI ~= false then
+if Config.ShowStatusUI ~= false and not IS_WSERVICE then -- W Service has no screen: the UI only costs memory
     task.spawn(function()
         local ok, err = pcall(buildStatusUI)
         if not ok then warn("[HorseLife] status UI failed:", err) end
@@ -532,7 +543,12 @@ end
 -- Re-run after teleports, rejoin on disconnect, anti-AFK, performance
 
 if IS_ZEROPOINT then GENV.__HLNoQueuedCopy = true end
-if queueTeleport then
+if IS_WSERVICE then
+    -- the folder's script already starts again in every server; a queued copy would run a second hunter
+    local clearQueue = clear_teleport_queue or clearteleportqueue or clearqueueonteleport
+    if clearQueue then pcall(clearQueue) end
+end
+if queueTeleport and not IS_WSERVICE then
     local clearQueue = clear_teleport_queue or clearteleportqueue or clearqueueonteleport
     if clearQueue then pcall(clearQueue) end
     local cfgJson = HttpService:JSONEncode(Config)
@@ -1036,6 +1052,51 @@ do
     end
     step(#missing == 0 and "all game modules loaded" or ("missing modules: " .. table.concat(missing, ", ")))
 end
+
+-- Some executors (Potassium/wservice) don't implement ReflectionService:GetEventsOfClass. The game's HUDGui
+-- calls it while starting and dies, so lassos get no "Equipped/Activated" handler and taming never starts
+-- ("No interface handler found for Equipped on RainbowLasso"). Answer that call ourselves, then start a fresh
+-- copy of HUDGui if the game's copy failed.
+do
+    local okH, hudErr = pcall(Sonar, "HUDGui")
+    if not okH and hookmetamethod and getnamecallmethod and not GENV.__HLReflectHook then
+        local okRS, RS = pcall(function() return game:GetService("ReflectionService") end)
+        if okRS and RS then
+            GENV.__HLReflectHook = true
+            local toolEvents = {}
+            for _, n in ipairs({ "Equipped", "Unequipped", "Activated", "Deactivated" }) do
+                toolEvents[#toolEvents + 1] = { Name = n }
+            end
+            local orig
+            orig = hookmetamethod(game, "__namecall", function(self, ...)
+                if self == RS and getnamecallmethod() == "GetEventsOfClass" then
+                    local okO, res = pcall(orig, self, ...)
+                    if okO and type(res) == "table" then return res end
+                    return toolEvents
+                end
+                return orig(self, ...)
+            end)
+        end
+        local okF, errF = pcall(function()
+            local src = ReplicatedStorage:FindFirstChild("_replicationFolder")
+            src = src and src:FindFirstChild("HUDGui")
+            assert(src, "HUDGui module not found")
+            local copy = src:Clone()
+            copy.Name = "HUDGui_HL"
+            copy.Parent = src.Parent
+            local done, rerr = false, nil
+            task.spawn(function()
+                local okR, e = pcall(require, copy)
+                if not okR then rerr = e end
+                done = true
+            end)
+            local tq = os.clock()
+            while not done and os.clock() - tq < 20 do task.wait(0.25) end
+            if rerr then error(rerr) end
+        end)
+        step("HUD failed to start (" .. tostring(hudErr):sub(1, 60) .. ") - restarted it:", okF and "ok" or tostring(errF))
+    end
+end
 if not (M.RemoteUtils and M.AnimalDataService and M.ItemDataService and M.ShopService and M.TameUtils) then
     step("required modules missing - rejoining")
     setTask("Game modules did not load - rejoining")
@@ -1489,6 +1550,16 @@ function F.marketVisited()
 end
 
 function F.refreshStatus()
+    if WS and type(WS.track) == "function" then
+        -- Track stats columns on W Service (the values from the last refresh)
+        pcall(WS.track, {
+            Coins = tonumber(Status.Coins) or 0,
+            RainbowLassos = tonumber(Status.Rainbow) or 0,
+            EventLassos = tonumber(Status.EventLassos) or 0,
+            MutationsCaught = tonumber(Status.Caught) or 0,
+            Mode = tostring(Status.Mode):sub(1, 64),
+        })
+    end
     if ZP and type(ZP.stats) == "function" then
         -- TrackStats columns on the ZeroPoint dashboard (the values from the last refresh)
         pcall(ZP.stats, {
