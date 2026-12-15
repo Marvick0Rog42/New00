@@ -1,4 +1,3 @@
--- su
 local PRIVATE_HELPER = [==[
 if game.GameId ~= 0 and game.GameId ~= 5422546686 then return end
 local g = (getgenv and getgenv()) or _G
@@ -574,6 +573,11 @@ do
     track(GuiService.ErrorMessageChanged:Connect(function(msg)
         if not alive() or msg == nil or msg == "" then return end
         if KickHandler then pcall(KickHandler, msg) end
+        if tostring(msg):find("requirements to join the Market Realm", 1, true) then
+            -- the server refused the Market Realm: don't try again for 3 hours (see F.marketReady)
+            State.MarketBlockedUntil = os.time() + 3 * 3600
+            pcall(saveState)
+        end
         if not Config.AutoRejoin or rejoining then return end
         rejoining = true
         task.delay(6, function()
@@ -1391,7 +1395,9 @@ function F.refreshStatus()
     local tut = F.tutorialDone()
     Status.Rows[9] = { name = "Tutorial", state = tut and "Done" or "Pending", good = tut }
     local mk = F.marketVisited()
-    Status.Rows[10] = { name = "Market Realm", state = mk and "Unlocked" or "Locked", good = mk }
+    local okMP, mkText = true, "Unlocked"
+    if not mk then okMP, mkText = pcall(F.marketProgress) end
+    Status.Rows[10] = { name = "Market Realm", state = okMP and tostring(mkText) or "Locked", good = mk }
     local evWant = tonumber(LassoCfg.Event) or 0
     local evHave = Status.EventLassos
     Status.Rows[11] = { name = "Event Lassos", state = string.format("%d / %d", evHave, evWant), good = evHave >= evWant }
@@ -1649,51 +1655,204 @@ function F.breedStep()
     end
 end
 
+-- Journey (species unlock) missions, in order: { type =, target =, text =, done = }. The mission list comes
+-- from the game (MissionsService), the progress from PlayerData Missions.SpeciesUnlocks.<species>.Missions
+function F.journeyMissions(species)
+    local MS = M.MissionsService
+    local folder = F.speciesData(species)
+    if not (MS and folder) then return {} end
+    local ok, data = pcall(MS.GetSpeciesUnlockData, PD, species)
+    if not (ok and type(data) == "table" and type(data.Missions) == "table") then return {} end
+    local mf = folder:FindFirstChild("Missions")
+    local out = {}
+    for i, m in ipairs(data.Missions) do
+        local v = mf and mf:FindFirstChild(tostring(i))
+        out[i] = {
+            type = type(m) == "table" and m.Type or nil,
+            target = type(m) == "table" and m.Target or nil,
+            text = type(m) == "table" and m.Description or nil,
+            done = v ~= nil and v.Value == true,
+        }
+    end
+    return out
+end
+
+-- A started, unfinished journey still has an open mission of this type ("Tame", "HarvestNode", "UnlockRealm"...)
+function F.journeyOpen(species, kind)
+    local f = F.speciesData(species)
+    if not (f and F.sval(f, "Started") == true) or F.sval(f, "Completed") == true then return false end
+    for _, m in ipairs(F.journeyMissions(species)) do
+        if m.type == kind and not m.done then return true end
+    end
+    return false
+end
+
+-- The journey that opens the Market Realm (Pony for GuideV4 accounts)
+function F.marketSpecies()
+    local PTS = M.PlaceTypeService
+    if not PTS then return "Pony" end
+    local okG, g = pcall(PTS.GetGuideUnlockSpecies, PD, "Market")
+    return (okG and type(g) == "string") and g or "Pony"
+end
+
+-- Can this account join the Market Realm? The game's realm menu lets you go as soon as the Pony journey
+-- has started, but the server kicks you ("You do not meet the requirements to join the Market Realm",
+-- error 267) until the journey's "Unlock the Market Realm" mission is done (or the journey is finished)
+function F.marketReady()
+    local b = F.speciesData("Bisorse")
+    if b and F.sval(b, "Completed") == true then return true end
+    local sp = F.marketSpecies()
+    local p = F.speciesData(sp)
+    if not p then return false end
+    if F.sval(p, "Completed") == true or F.sval(p, "Claimed") == true then return true end
+    if F.sval(p, "Started") ~= true then return false end
+    if os.time() < (tonumber(State.MarketBlockedUntil) or 0) then return false end
+    local others = true
+    for _, m in ipairs(F.journeyMissions(sp)) do
+        if m.type == "UnlockRealm" then
+            if m.done then return true end
+        elseif not m.done then
+            others = false
+        end
+    end
+    -- everything else done but the Unlock press didn't register: try the realm anyway (a kick blocks 3 h)
+    return others and (tonumber(State.UnlockPresses) or 0) >= 3
+end
+
+-- One line for the status panel: where the Market unlock stands
+function F.marketProgress()
+    local function count(sp)
+        local n, done = 0, 0
+        for _, m in ipairs(F.journeyMissions(sp)) do
+            n = n + 1
+            if m.done then done = done + 1 end
+        end
+        return string.format("%s %d/%d", sp, done, n)
+    end
+    if not F.horseLicensed() then return count("Horse") end
+    local wait = (tonumber(State.MarketBlockedUntil) or 0) - os.time()
+    if wait > 0 then return string.format("Kicked, retry %dm", math.ceil(wait / 60)) end
+    if F.marketReady() then return "Ready" end
+    local sp = F.marketSpecies()
+    local p = F.speciesData(sp)
+    if not (p and F.sval(p, "Started") == true) then return sp .. " not started" end
+    return count(sp)
+end
+
+-- Break a harvestable (present, berry bush, apple barrel...) with your horse out beside you
+function F.breakNode(node)
+    local pos = node:GetPivot().Position
+    F.waitBeforeGoing(pos)
+    F.moveNear(pos, 7)
+    if Config.DryRun then
+        log("[dry run] would break a", node.Name)
+        return
+    end
+    task.wait(2) -- let the horse catch up
+    local remote = node:FindFirstChild("RemoteEvent")
+    if not remote then return end
+    local horse = F.bringOutHorse()
+    local busy = false
+    local t0 = os.clock()
+    while alive() and os.clock() - t0 < 90 and not Session.HuntWake do
+        if not node.Parent or (tonumber(node:GetAttribute("Value")) or 0) <= 0 then break end
+        local rr = F.root()
+        if rr and (rr.Position - pos).Magnitude > 30 then F.moveNear(pos, 7) end
+        if not busy then
+            busy = true
+            task.spawn(function()
+                -- the hit that breaks it can take a long time to return
+                pcall(remote.InvokeServer, remote, horse)
+                busy = false
+            end)
+        end
+        task.wait(1.25)
+    end
+    task.wait(1.5)
+end
+
+-- Journey step "Forage once" (Horse journey and the Market journey): break the cheapest harvestable nearby
+function F.forageStep()
+    if not (F.journeyOpen("Horse", "HarvestNode") or F.journeyOpen(F.marketSpecies(), "HarvestNode")) then
+        return false
+    end
+    if os.clock() < (Session.NextForage or 0) then return false end
+    Session.NextForage = os.clock() + 120
+    local inter = workspace:FindFirstChild("Interactions")
+    local res = inter and inter:FindFirstChild("Resource")
+    local r = F.root()
+    if not (res and r) then return false end
+    local best, bestScore
+    for _, p in ipairs(res:GetChildren()) do
+        local v = tonumber(p:GetAttribute("Value")) or 0
+        if v > 0 and p:FindFirstChild("RemoteEvent") then
+            -- small ones break fast: weigh what's left to break against the walk
+            local score = (p:GetPivot().Position - r.Position).Magnitude + v * 10
+            if not bestScore or score < bestScore then best, bestScore = p, score end
+        end
+    end
+    if not best then return false end
+    if F.ridingModel() and not Config.DryRun then
+        F.dismount()
+        task.wait(1)
+    end
+    if not F.bringOutHorse() then
+        setTask("Foraging: couldn't bring out a horse")
+        return false
+    end
+    setTask("Market journey: foraging once (" .. best.Name .. ")")
+    F.breakNode(best)
+    return true
+end
+
 function F.marketStep()
     if not Config.AutoUnlockMarket or F.marketVisited() then return end
     if os.clock() < (Session.NextMarket or 0) then return end
     Session.NextMarket = os.clock() + 90
-    local PTS = M.PlaceTypeService
     if not F.horseLicensed() then
+        -- Horse journey: breed and claim a foal, tame a horse (farming does it), forage once
+        if F.forageStep() then return end
         pcall(F.breedStep)
         return
     end
-    -- Breeding Mastery step "Buy a Rare lasso": one Woven Lasso
+    -- Breeding Mastery step "Buy a Rare lasso": one Woven Lasso (also the Pony journey's "Buy a rare lasso")
     if F.itemCount("WovenLasso") <= 0 and not State.BoughtWoven then
         if F.buyItem("WovenLasso", 1) then
             State.BoughtWoven = true
             saveState()
         end
     end
-    local okS, canStart = pcall(M.MissionsService.CanStartSpeciesUnlock, PW, "Pony")
+    local sp = F.marketSpecies()
+    local okS, canStart = pcall(M.MissionsService.CanStartSpeciesUnlock, PW, sp)
     if okS and canStart == true then
-        setTask("Starting the Pony journey")
-        pcall(F.invoke, "StartSpeciesUnlockRemote", "Pony")
+        setTask("Starting the " .. sp .. " journey")
+        pcall(F.invoke, "StartSpeciesUnlockRemote", sp)
         task.wait(1)
     end
-    if PTS then
-        local okB, shows = pcall(PTS.ShowsUnlockButton, PD, "Market")
-        if okB and shows == true then
-            setTask("Unlocking the Market Realm")
-            pcall(F.invoke, "TrainerLessonRemote", "UnlockRealm", "Market")
-            task.wait(1)
-        end
-        local okU, unlocked = pcall(PTS.IsGuideUnlocked, PD, "Market")
-        if okU and unlocked == true and os.time() > (tonumber(State.MarketTryAt) or 0) then
-            State.MarketTryAt = os.time() + 1800
+    -- "Tame a Pony" is done by farming (see needFarm); "Forage once" here
+    if F.forageStep() then return end
+    -- "Unlock the Market Realm": the Unlock button on the realm card
+    if F.journeyOpen(sp, "UnlockRealm") then
+        setTask("Unlocking the Market Realm")
+        pcall(F.invoke, "TrainerLessonRemote", "UnlockRealm", "Market")
+        State.UnlockPresses = (tonumber(State.UnlockPresses) or 0) + 1
+        saveState()
+        task.wait(2)
+    end
+    if F.marketReady() and os.time() > (tonumber(State.MarketTryAt) or 0) then
+        State.MarketTryAt = os.time() + 1800
+        saveState()
+        if F.inPrivate() then
+            State.MarketTryAt = 0
             saveState()
-            if F.inPrivate() then
-                State.MarketTryAt = 0
-                saveState()
-                F.leavePrivate("visiting the Market Realm (not allowed from a private server)")
-                return
-            end
-            setTask("Visiting the Market Realm once")
-            if not Config.DryRun and M.WorldTeleportClient then
-                pcall(M.WorldTeleportClient.TeleportToRealm, "Market", "Market Realm")
-                local t = os.clock()
-                while alive() and os.clock() - t < 30 do task.wait(1) end
-            end
+            F.leavePrivate("visiting the Market Realm (not allowed from a private server)")
+            return
+        end
+        setTask("Visiting the Market Realm once")
+        if not Config.DryRun and M.WorldTeleportClient then
+            pcall(M.WorldTeleportClient.TeleportToRealm, "Market", "Market Realm")
+            local t = os.clock()
+            while alive() and os.clock() - t < 30 do task.wait(1) end
         end
     end
 end
@@ -1820,7 +1979,13 @@ end
 function F.needFarm()
     if not FarmCfg.Enabled then return false end
     local rainbowShort = LassoCfg.BuyRainbow and F.itemCount("RainbowLasso") < (tonumber(LassoCfg.Rainbow) or 0)
-    return rainbowShort or F.coins() < (tonumber(FarmCfg.Target) or 0)
+    if rainbowShort or F.coins() < (tonumber(FarmCfg.Target) or 0) then return true end
+    -- the Market unlock's "Tame a horse" / "Tame a Pony" journey steps are done by farming
+    if Config.AutoUnlockMarket and not F.marketVisited() then
+        if F.journeyOpen("Horse", "Tame") then return true end
+        if F.horseLicensed() and F.journeyOpen(F.marketSpecies(), "Tame") then return true end
+    end
+    return false
 end
 
 -- Open "Pet N horses" mission tasks (mailbox / daily): they pay coins and lassos, which is the way
@@ -2102,37 +2267,13 @@ function F.presentStep()
         setTask("Presents: none standing, waiting for respawns")
         return false
     end
-    local pos = best:GetPivot().Position
     Session.PresentSkip[best] = now + 300
     Status.Mode = "Event"
     setTask(string.format("Opening a present for a Snow Lasso (event lassos %d / %d)",
         F.eventLassoCount(), tonumber(LassoCfg.Event) or 0))
-    F.waitBeforeGoing(pos)
-    F.moveNear(pos, 7)
-    if Config.DryRun then
-        log("[dry run] would break a present", math.floor(bestD), "studs away")
-        return true
-    end
-    task.wait(2) -- let the horse catch up
-    local remote = best:FindFirstChild("RemoteEvent")
     local before = F.eventLassoCount()
-    local busy = false
-    local t0 = os.clock()
-    while alive() and os.clock() - t0 < 90 and not Session.HuntWake do
-        if not best.Parent or (tonumber(best:GetAttribute("Value")) or 0) <= 0 then break end
-        local rr = F.root()
-        if rr and (rr.Position - pos).Magnitude > 30 then F.moveNear(pos, 7) end
-        if not busy then
-            busy = true
-            task.spawn(function()
-                -- the hit that breaks it can take a long time to return
-                pcall(remote.InvokeServer, remote, horse)
-                busy = false
-            end)
-        end
-        task.wait(1.25)
-    end
-    task.wait(1.5)
+    F.breakNode(best)
+    if Config.DryRun then return true end
     State.PresentsOpened = (tonumber(State.PresentsOpened) or 0) + 1
     saveState()
     local got = F.eventLassoCount() - before
@@ -2877,8 +3018,7 @@ end
 -- The Market Realm can be visited now and hasn't been yet
 function F.marketVisitDue()
     if not Config.AutoUnlockMarket or F.marketVisited() or not M.PlaceTypeService then return false end
-    local ok, unlocked = pcall(M.PlaceTypeService.IsGuideUnlocked, PD, "Market")
-    return ok and unlocked == true
+    return F.marketReady()
 end
 
 -- Should this account be in a private server right now? Not while a realm trip is due: the game
