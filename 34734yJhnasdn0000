@@ -1,3 +1,4 @@
+-- se
 local PRIVATE_HELPER = [==[
 if game.GameId ~= 0 and game.GameId ~= 5422546686 then return end
 local g = (getgenv and getgenv()) or _G
@@ -1349,10 +1350,23 @@ function F.tutorialDone()
     return stage ~= nil and stage.Value == ((okC and completed) or "Completed")
 end
 
+-- Visited once = done. Our own save counts too: on some accounts the game's VisitedRealms flag
+-- never shows the visit, and they kept teleporting back to the Market Realm
 function F.marketVisited()
+    if tonumber(State.MarketVisitedAt) then return true end
     local vr = PD:FindFirstChild("VisitedRealms")
     local m = vr and vr:FindFirstChild("Market")
-    return m ~= nil and m.Value == true
+    if m == nil then return false end
+    local okV, v = pcall(function() return m.Value end)
+    return (okV and v ~= nil and v ~= false and v ~= 0 and v ~= "") or (not m:IsA("ValueBase"))
+end
+
+function F.inMarket()
+    if game.PlaceId == MARKET_PLACE then return true end
+    local PTS = M.PlaceTypeService
+    if not PTS then return false end
+    local ok, t = pcall(PTS.GetPlaceType, game.PlaceId)
+    return ok and t == "Market"
 end
 
 function F.refreshStatus()
@@ -3437,7 +3451,7 @@ if F.inPrivate() and State.GoPrivate then
 end
 
 -- Market Realm reached: that completes the unlock mission. Claim it, then go back to the main realm
-if game.PlaceId == MARKET_PLACE then
+if F.inMarket() then
     State.MarketVisitedAt = os.time()
     saveState()
     setTask("Market Realm visited - going back")
