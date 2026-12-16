@@ -1,3 +1,4 @@
+-- so
 local PRIVATE_HELPER = [==[
 if game.GameId ~= 0 and game.GameId ~= 5422546686 then return end
 local g = (getgenv and getgenv()) or _G
@@ -1930,14 +1931,21 @@ function F.journeyMissions(species)
     return out
 end
 
--- A started, unfinished journey still has an open mission of this type ("Tame", "HarvestNode", "UnlockRealm"...)
-function F.journeyOpen(species, kind)
+-- The journey's current step: its first mission not done yet. The game counts journey missions in
+-- order, so e.g. foraging before "Tame a Pony" is done doesn't count for the Pony journey's "Forage once"
+function F.journeyCurrent(species)
     local f = F.speciesData(species)
-    if not (f and F.sval(f, "Started") == true) or F.sval(f, "Completed") == true then return false end
-    for _, m in ipairs(F.journeyMissions(species)) do
-        if m.type == kind and not m.done then return true end
+    if not (f and F.sval(f, "Started") == true) or F.sval(f, "Completed") == true then return nil end
+    for i, m in ipairs(F.journeyMissions(species)) do
+        if not m.done then return m, i end
     end
-    return false
+    return nil
+end
+
+-- Is the journey's current step of this type ("Tame", "HarvestNode", "UnlockRealm"...)?
+function F.journeyOpen(species, kind)
+    local m = F.journeyCurrent(species)
+    return m ~= nil and m.type == kind
 end
 
 -- The journey that opens the Market Realm (Pony for GuideV4 accounts)
@@ -1980,7 +1988,8 @@ function F.marketProgress()
             n = n + 1
             if m.done then done = done + 1 end
         end
-        return string.format("%s %d/%d", sp, done, n)
+        local cur = F.journeyCurrent(sp)
+        return string.format("%s %d/%d", sp, done, n) .. (cur and cur.type and (" " .. tostring(cur.type)) or "")
     end
     if not F.horseLicensed() then return count("Horse") end
     local wait = (tonumber(State.MarketBlockedUntil) or 0) - os.time()
@@ -2022,6 +2031,7 @@ function F.breakNode(node)
         task.wait(1.25)
     end
     task.wait(1.5)
+    return not node.Parent or (tonumber(node:GetAttribute("Value")) or 0) <= 0
 end
 
 -- Journey step "Forage once" (Horse journey and the Market journey): break the cheapest harvestable nearby
@@ -2054,7 +2064,21 @@ function F.forageStep()
         return false
     end
     setTask("Market journey: foraging once (" .. best.Name .. ")")
-    F.breakNode(best)
+    local broke = F.breakNode(best)
+    local t = os.clock()
+    local function counted()
+        return not (F.journeyOpen("Horse", "HarvestNode") or F.journeyOpen(F.marketSpecies(), "HarvestNode"))
+    end
+    while alive() and os.clock() - t < 10 and not counted() do task.wait(0.5) end
+    if counted() then
+        log("journey: Forage once done")
+    elseif broke then
+        -- broke it but the step didn't count: don't keep breaking things every 2 minutes
+        Session.NextForage = os.clock() + 900
+        log("journey: broke a", best.Name, "but Forage once didn't count, trying again in 15 min")
+    else
+        log("journey: couldn't break the", best.Name, "(horse too far or too weak?)")
+    end
     return true
 end
 
@@ -2082,7 +2106,21 @@ function F.marketStep()
         pcall(F.invoke, "StartSpeciesUnlockRemote", sp)
         task.wait(1)
     end
-    -- "Tame a Pony" is done by farming (see needFarm); "Forage once" here
+    -- "Tame a Pony" is done by farming (see needFarm)
+    -- "Buy a rare lasso" only counts while it's the current step (a Woven Lasso bought earlier doesn't)
+    local cur = F.journeyCurrent(sp)
+    if cur and cur.type == "BuyItem" and type(cur.target) == "string" and (tonumber(State.JourneyBuys) or 0) < 3
+        and os.time() > (tonumber(State.JourneyBuyAt) or 0) then
+        State.JourneyBuyAt = os.time() + 900
+        State.JourneyBuys = (tonumber(State.JourneyBuys) or 0) + 1
+        saveState()
+        setTask("Market journey: buying a " .. cur.target)
+        local ok, why = F.buyItem(cur.target, 1)
+        log("journey: buy", cur.target, ok and "ok" or ("failed: " .. tostring(why)))
+        task.wait(2)
+        return
+    end
+    -- "Forage once"
     if F.forageStep() then return end
     -- "Unlock the Market Realm": the Unlock button on the realm card
     if F.journeyOpen(sp, "UnlockRealm") then
