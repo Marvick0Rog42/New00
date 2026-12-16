@@ -1,4 +1,4 @@
--- so
+-- ok
 local PRIVATE_HELPER = [==[
 if game.GameId ~= 0 and game.GameId ~= 5422546686 then return end
 local g = (getgenv and getgenv()) or _G
@@ -2014,24 +2014,50 @@ function F.breakNode(node)
     local remote = node:FindFirstChild("RemoteEvent")
     if not remote then return end
     local horse = F.bringOutHorse()
-    local busy = false
+    -- Two ways the game takes damage: the horse's hit (node.RemoteEvent, damage = the horse's harvest
+    -- strength, nothing for some horses) and the click minigame's progress report (HarvestMinigameProgress,
+    -- 5 per report, any horse). Send both; the minigame one is what breaks it when the horse can't.
+    local mg = nil
+    if M.RemoteUtils then
+        local okR, r = pcall(M.RemoteUtils.GetRemoteFunction, "HarvestMinigameProgress")
+        if okR then mg = r end
+    end
+    local busy, mgBusy = false, false
+    local hits, horseDmg, mgDmg = 0, 0, 0
     local t0 = os.clock()
     while alive() and os.clock() - t0 < 90 and not Session.HuntWake do
         if not node.Parent or (tonumber(node:GetAttribute("Value")) or 0) <= 0 then break end
         local rr = F.root()
         if rr and (rr.Position - pos).Magnitude > 30 then F.moveNear(pos, 7) end
+        horse = F.horseModel() or horse
         if not busy then
             busy = true
+            hits = hits + 1
             task.spawn(function()
                 -- the hit that breaks it can take a long time to return
-                pcall(remote.InvokeServer, remote, horse)
+                local okH, d = pcall(remote.InvokeServer, remote, horse)
+                if okH and tonumber(d) then horseDmg = horseDmg + tonumber(d) end
                 busy = false
             end)
         end
-        task.wait(1.25)
+        if mg and not mgBusy then
+            mgBusy = true
+            task.spawn(function()
+                local okM, d = pcall(function() return mg:InvokeServer(node, 1, horse) end)
+                if okM and tonumber(d) then mgDmg = mgDmg + tonumber(d) end
+                mgBusy = false
+            end)
+        end
+        task.wait(0.4)
     end
     task.wait(1.5)
-    return not node.Parent or (tonumber(node:GetAttribute("Value")) or 0) <= 0
+    local broke = not node.Parent or (tonumber(node:GetAttribute("Value")) or 0) <= 0
+    if not broke then
+        log(string.format("break %s: %d hits, horse dmg %s, click dmg %s, horse %s, minigame remote %s, %.0f studs",
+            node.Name, hits, tostring(horseDmg), tostring(mgDmg), horse and horse.Name or "none", tostring(mg ~= nil),
+            (F.root() and (F.root().Position - pos).Magnitude) or -1))
+    end
+    return broke
 end
 
 -- Journey step "Forage once" (Horse journey and the Market journey): break the cheapest harvestable nearby
