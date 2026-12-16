@@ -1,4 +1,3 @@
--- not okay hehe
 local PRIVATE_HELPER = [==[
 if game.GameId ~= 0 and game.GameId ~= 5422546686 then return end
 local g = (getgenv and getgenv()) or _G
@@ -3007,19 +3006,62 @@ function F.accountIndex(name)
     return nil
 end
 
--- Another configured account in this public server that ranks above us (earlier in the list)
+-- Accounts sign in by themselves: each one keeps a small file named after it in a folder every account
+-- shares (one workspace per W Service folder; one executor workspace per PC). To see whether a player in
+-- this server is one of ours, look up only that player's file - the same cost with 20 accounts or 2,000.
+local ACCOUNT_DIR = "HorseLifeAccounts"
+local AccountSeen = {} -- [lower name] = { ours = bool, at = os.clock() }
+
+function F.registerSelf()
+    if not hasFiles then return end
+    pcall(function()
+        if type(isfolder) == "function" and type(makefolder) == "function" and not isfolder(ACCOUNT_DIR) then
+            makefolder(ACCOUNT_DIR)
+        end
+        writefile(ACCOUNT_DIR .. "/" .. LocalPlayer.Name:lower() .. ".json",
+            HttpService:JSONEncode({ uid = LocalPlayer.UserId, name = LocalPlayer.Name, at = os.time() }))
+    end)
+end
+
+-- Is this player one of our accounts? Listed in Accounts, on the stat tracker's account list (every
+-- account on any device/executor that reports to the same tracker), or signed in to the shared folder
+function F.isOurAccount(name)
+    if F.accountIndex(name) then return true end
+    local key = tostring(name):lower()
+    if type(State.Peers) == "table" and State.Peers[key] then return true end
+    if not hasFiles then return false end
+    local c = AccountSeen[key]
+    -- yes stays yes; a no is looked up again after 20 s (that account may have just started)
+    if c and (c.ours or os.clock() - c.at < 20) then return c.ours end
+    local okF, ours = pcall(isfile, ACCOUNT_DIR .. "/" .. key .. ".json")
+    ours = okF and ours == true
+    AccountSeen[key] = { ours = ours, at = os.clock() }
+    return ours
+end
+
+-- Another of our accounts in this public server whose name comes first alphabetically: the later name
+-- leaves, so the two never both go. A new account isn't on the others' lists for up to 6 hours, so if
+-- one that should leave is still here after 2.5 minutes, it doesn't know about us: we leave instead.
+local SharedSince = {} -- [lower name] = os.clock() first seen here
 function F.sharedWith()
     if F.inPrivate() then return nil end
-    local mine = F.accountIndex(LocalPlayer.Name)
-    if not mine then return nil end
+    local myKey = LocalPlayer.Name:lower()
+    local here = {}
     for _, p in ipairs(Players:GetPlayers()) do
-        if p ~= LocalPlayer then
-            local i = F.accountIndex(p.Name)
-            if i and i < mine then return p.Name end
+        local k = p.Name:lower()
+        if p ~= LocalPlayer and F.isOurAccount(p.Name) then
+            here[k] = true
+            if k < myKey then return p.Name end
+            SharedSince[k] = SharedSince[k] or os.clock()
+            if os.clock() - SharedSince[k] > 150 then return p.Name end
         end
+    end
+    for k in pairs(SharedSince) do
+        if not here[k] then SharedSince[k] = nil end
     end
     return nil
 end
+F.registerSelf()
 
 function F.fetchServers(placeId)
     local url = ("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=100&excludeFullGames=true"):format(placeId)
@@ -3067,7 +3109,8 @@ function F.hop(why)
     end
     if #list == 0 then return false end
     table.sort(list, function(a, b) return tonumber(a.playing) < tonumber(b.playing) end)
-    local pick = list[((F.accountIndex(LocalPlayer.Name) or math.random(1, 5)) - 1) % #list + 1]
+    local slot = F.accountIndex(LocalPlayer.Name) or (LocalPlayer.UserId % 50 + math.random(0, 9))
+    local pick = list[(slot - 1) % #list + 1]
     State.RecentServers[pick.id] = now
     saveState()
     log("server hop ->", pick.id, "players", pick.playing, "(" .. why .. ")")
@@ -3176,7 +3219,7 @@ do
 end
 
 track(Players.PlayerAdded:Connect(function(p)
-    if F.accountIndex(p.Name) then Session.CheckShare = true end
+    if F.isOurAccount(p.Name) then Session.CheckShare = true end
 end))
 
 task.spawn(function()
@@ -3278,6 +3321,8 @@ do
                 lassos = lassos,
                 catches = {},
                 kicked = kicked,
+                -- every 6 h: ask for all our accounts' names (see F.isOurAccount)
+                peers = os.time() - (tonumber(State.PeersAt) or 0) >= 6 * 3600 or nil,
             }
             local first = math.min(confirmed, #State.Caught)
             local last = math.min(#State.Caught, first + 50)
@@ -3310,8 +3355,10 @@ do
             while not job.done and os.clock() - t0 < 130 do task.wait(0.25) end
             local res = job.res
             local good = job.ok and type(res) == "table" and res.StatusCode == 200
+            local answer
             if good then
-                local okJ, answer = pcall(function() return HttpService:JSONDecode(tostring(res.Body)) end)
+                local okJ
+                okJ, answer = pcall(function() return HttpService:JSONDecode(tostring(res.Body)) end)
                 good = okJ and type(answer) == "table" and answer.ok == true
             end
             if not good then
@@ -3323,6 +3370,12 @@ do
                     log("stat tracker: send failed (" .. why .. ") - will keep trying")
                 end
                 return false
+            end
+            if type(answer.accounts) == "table" then
+                local peers = {}
+                for _, n in ipairs(answer.accounts) do peers[tostring(n):lower()] = true end
+                State.Peers = peers
+                State.PeersAt = os.time()
             end
             confirmed = math.max(confirmed, last)
             State.TrackCatches = confirmed
@@ -3347,7 +3400,8 @@ do
             task.wait(Random.new():NextNumber(3, 20))
             local sig0 = currentSig()
             if (sig0 and sig0 ~= State.TrackSig) or #State.Caught > confirmed
-                or os.time() - (tonumber(State.TrackAt) or 0) >= 900 then
+                or os.time() - (tonumber(State.TrackAt) or 0) >= 900
+                or os.time() - (tonumber(State.PeersAt) or 0) >= 6 * 3600 then
                 send()
             end
             local pendingSig, pendingSince, lastPhase = nil, 0, -math.huge
@@ -3359,7 +3413,7 @@ do
                         send() -- a new catch: right away
                     elseif sig and sig ~= State.TrackSig then
                         if sig ~= pendingSig then pendingSig, pendingSince = sig, os.clock() end
-                        if os.clock() - pendingSince >= 20 and os.clock() - lastPhase >= 90 then
+                        if os.clock() - pendingSince >= 20 and os.clock() - lastPhase >= 240 then
                             lastPhase = os.clock()
                             send()
                         end
