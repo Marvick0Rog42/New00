@@ -1,4 +1,4 @@
--- pls work bruh
+-- f6
 local PRIVATE_HELPER = [==[
 if game.GameId ~= 0 and game.GameId ~= 5422546686 then return end
 local g = (getgenv and getgenv()) or _G
@@ -130,12 +130,14 @@ local DEFAULTS = {
         Mode = "Stay",
         HopEveryMinutes = 6,
         TameWhileRiding = true,
+        EventHorses = true,
+        SearchMap = true,
     },
     Accounts = {},
     PrivateServer = true,
     PrivateAfterTutorial = true,
     PrivateAfterEventCatch = true,
-    Webhook = { Enabled = true, URL = "", Mention = "" },
+    Webhook = { Enabled = true, URL = "", Mention = "", SpawnAlerts = true },
     Tracker = { Enabled = true, URL = "https://hl-stats.horselife-tracker.workers.dev", Key = "uRFUoC8wMLFFkJ--KmnPSs9hLh4yOrab", Label = "" },
     ScriptURL = "",
     ScriptFile = "HorseLifeHunter.lua",
@@ -535,7 +537,7 @@ task.spawn(function()
     end
 end)
 
-local function webhook(title, description, color, fields)
+local function webhook(title, description, color, fields, noMention)
     local W = Config.Webhook
     if not (type(W) == "table" and W.Enabled and type(W.URL) == "string" and W.URL:find("^https?://")) then return end
     if not httpRequest then return end
@@ -552,7 +554,7 @@ local function webhook(title, description, color, fields)
             timestamp = DateTime.now():ToIsoDate(),
         } },
     }
-    if type(W.Mention) == "string" and W.Mention ~= "" then body.content = W.Mention end
+    if not noMention and type(W.Mention) == "string" and W.Mention ~= "" then body.content = W.Mention end
     webSend({
         Url = W.URL,
         Method = "POST",
@@ -1296,7 +1298,7 @@ function F.huntLasso(species)
     -- species the farm lassos can't tame
     local bestPrice
     for _, name in ipairs(candidates) do
-        if F.itemCount(name) > 0 and F.canUse(species, name) then
+        if F.itemCount(name) > 0 and F.canUse(species, name) and not F.lassoBad(name) then
             local pts = F.points(species, name)
             local price = F.lassoPrice(name) or 1000
             if not bestPts or pts > bestPts or (pts == bestPts and price < bestPrice) then
@@ -1406,6 +1408,27 @@ function F.equip(name)
     return false
 end
 
+-- A lasso that fails to equip 3 times in a row (seen with Torn Lassos) is left alone for 5 min
+function F.lassoBad(name)
+    return Session.BadLasso ~= nil and (Session.BadLasso[name] or 0) > os.clock()
+end
+
+function F.equipFailed(name)
+    Session.EquipFails = Session.EquipFails or {}
+    Session.BadLasso = Session.BadLasso or {}
+    local n = (Session.EquipFails[name] or 0) + 1
+    Session.EquipFails[name] = n
+    if n >= 3 then
+        Session.EquipFails[name] = 0
+        Session.BadLasso[name] = os.clock() + 300
+        log("can't equip " .. name .. " (3 tries) - not using it for 5 min")
+    end
+end
+
+function F.equipOk(name)
+    if Session.EquipFails then Session.EquipFails[name] = 0 end
+end
+
 function F.moveNear(pos, dist)
     local char = LocalPlayer.Character
     local hrp = char and char:FindFirstChild("HumanoidRootPart")
@@ -1472,19 +1495,33 @@ function F.mutationsOf(si)
     return list
 end
 
+-- Name of the event's special horse ("Festive Spirit" at Christmas)
+function F.eventHorseName()
+    local ok, title = pcall(function()
+        return M.Constants.CurrentEvent.EventHorseSpawns.Announcements.Spawned.Title
+    end)
+    return (ok and type(title) == "string" and title ~= "") and title or "Event"
+end
+
 function F.wildInfo(part)
     if not part:IsA("BasePart") or not part:FindFirstChild("TameEvent") then return nil end
     local si = part:FindFirstChild("SlotInfo")
     if not si then return nil end
-    local species = F.sval(si, "Species") or "?"
+    -- someone else's personal (horseshoe) spawn: the server only lets its owner tame it
+    if part:GetAttribute("PersonalSpawn") and part:GetAttribute("ownerId") ~= LocalPlayer.UserId then return nil end
+    local species = F.sval(si, "Species") or part.Name
     local rare = part:GetAttribute("RareMutation")
+    local muts = F.mutationsOf(si)
     local wanted = nil
     if rare and WANTED[tostring(rare):lower()] then wanted = tostring(rare) end
     if not wanted then
-        for _, m in ipairs(F.mutationsOf(si)) do
+        for _, m in ipairs(muts) do
             if WANTED[tostring(m):lower()] then wanted = tostring(m) break end
         end
     end
+    -- the event's special horse: Origin "Developer", never on the rare-spawn feed
+    local eventHorse = F.sval(si, "Origin") == "Developer"
+    if eventHorse and not wanted and HuntCfg.EventHorses ~= false then wanted = F.eventHorseName() end
     return {
         part = part,
         id = part:GetAttribute("ID") or part,
@@ -1492,6 +1529,9 @@ function F.wildInfo(part)
         rare = rare,
         wanted = wanted,
         event = F.isEventSpecies(species),
+        eventHorse = eventHorse,
+        mutated = F.sval(si, "OriginBuff") == "Mutated",
+        mutations = muts,
     }
 end
 
@@ -1507,7 +1547,7 @@ function F.newSlotSince(before, species)
     local folder = F.animals()
     if not folder then return nil end
     for _, s in ipairs(folder:GetChildren()) do
-        if not before[s] and F.sval(s, "Species") == species then return s end
+        if not before[s] and (species == nil or F.sval(s, "Species") == species) then return s end
     end
     return nil
 end
@@ -1536,7 +1576,11 @@ function F.tame(info, lasso, lassoFn, timeout)
     end
     F.moveNear(part.Position)
     task.wait(0.3)
-    if not F.equip(lasso) then return "couldn't equip " .. lasso end
+    if not F.equip(lasso) then
+        F.equipFailed(lasso)
+        return "couldn't equip " .. lasso
+    end
+    F.equipOk(lasso)
     if Config.DryRun then
         log("[dry run] would tame", info.species, "with", lasso)
         return "dry run"
@@ -1553,11 +1597,13 @@ function F.tame(info, lasso, lassoFn, timeout)
         if slot then return "ok", slot, lasso end
         if Session.FarmTaming and Session.HuntWake then return "a rare horse spawned" end
         if not part.Parent then
+            -- tamed: on a busy client the new horse can take several seconds to show up in the stable
             local t1 = os.clock()
-            while os.clock() - t1 < 2.5 do
-                slot = F.newSlotSince(before, info.species)
+            local waitFor = info.wanted and 10 or 3
+            while os.clock() - t1 < waitFor do
+                slot = F.newSlotSince(before, info.species) or F.newSlotSince(before)
                 if slot then return "ok", slot, lasso end
-                task.wait(0.1)
+                task.wait(0.2)
             end
             return "the horse disappeared"
         end
@@ -2207,10 +2253,10 @@ local FARM_LASSOS = { "TornLasso", "StringLasso", "WovenLasso", "BraidedLasso", 
 
 function F.farmLasso(species)
     local name = tostring(FarmCfg.FarmLasso or "WesternLasso")
-    if F.itemCount(name) > 0 and F.canUse(species, name) then return name end
+    if F.itemCount(name) > 0 and F.canUse(species, name) and not F.lassoBad(name) then return name end
     -- other cheap lassos we already own (free ones from rewards first)
     for _, n in ipairs(FARM_LASSOS) do
-        if F.itemCount(n) > 0 and F.canUse(species, n) then return n end
+        if F.itemCount(n) > 0 and F.canUse(species, n) and not F.lassoBad(n) then return n end
     end
     -- stuck: no farm lasso and no coins for one. One Rainbow Lasso tames a horse that sells for about
     -- what it cost, which gets the farm going again
@@ -2232,7 +2278,7 @@ function F.farmReserve()
 end
 
 function F.isFarmTarget(info)
-    if info.rare or info.wanted or info.event then return false end
+    if info.rare or info.wanted or info.event or info.eventHorse or info.mutated then return false end
     if info.species == "Fairy" or info.species == "Horse_Boss" then return false end
     return true
 end
@@ -2290,6 +2336,7 @@ end
 function F.sellable(slot)
     if State.Protected[slot.Name] or State.Breeders[slot.Name] then return false end
     if F.sval(slot, "Favorite") == true then return false end
+    if F.sval(slot, "Origin") == "Developer" or F.sval(slot, "OriginBuff") == "Mutated" then return false end
     local okC, pregnant = pcall(M.AnimalDataService.HasChild, slot)
     if okC and pregnant then return false end
     for _, m in ipairs(F.mutationsOf(slot)) do
@@ -2410,7 +2457,7 @@ function F.farmStep()
         local ok, why = F.buyItem(name, 3)
         if not ok then
             for _, n in ipairs({ "VibrantLasso", "WovenLasso", "StringLasso", "TornLasso" }) do
-                if n ~= name and F.canUse(info.species, n) and F.buyItem(n, 1) then
+                if n ~= name and not F.lassoBad(n) and F.canUse(info.species, n) and F.buyItem(n, 1) then
                     ok = true
                     break
                 end
@@ -3181,8 +3228,65 @@ task.spawn(function()
     end)
 end)
 
--- A wanted rare horse is alive in this server (announced, or in sight): don't leave the server for anything
--- else. One that can't be caught stops counting 15 min after it was first seen
+-- The server's board of special horses up right now (workspace sign, moved into PlayerGui by the game):
+-- rows named "Mutation" are sky-mutation rares and the event's special horse. No position on it
+function F.boardRows()
+    local rows = {}
+    local guis = {}
+    pcall(function() guis = game:GetService("CollectionService"):GetTagged("SpecialSpawnedHorses") end)
+    if #guis == 0 then
+        local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+        for _, g in ipairs(pg and pg:GetChildren() or {}) do
+            if g:IsA("SurfaceGui") then table.insert(guis, g) end
+        end
+    end
+    for _, g in ipairs(guis) do
+        local cf = g:FindFirstChild("ContainerFrame")
+        local ct = cf and cf:FindFirstChild("Content")
+        local sh = ct and ct:FindFirstChild("SpawnedHorses")
+        for _, row in ipairs(sh and sh:GetChildren() or {}) do
+            if row.Name == "Mutation" and row:IsA("GuiObject") and row.Visible then
+                local st = row:FindFirstChild("SpeciesType", true)
+                table.insert(rows, { row = row, species = (st and st:IsA("TextLabel") and st.Text ~= "") and st.Text or "?" })
+            end
+        end
+    end
+    return rows
+end
+
+-- A board entry whose horse isn't in sight: search for it, at most 3 times a minute apart and only in its
+-- first 15 min. peek = still worth staying for (ignores the minute between searches)
+function F.boardTarget(peek)
+    if HuntCfg.SearchMap == false then return nil end
+    local rows = F.boardRows()
+    if #rows == 0 then return nil end
+    local now = os.clock()
+    Session.Board = Session.Board or {}
+    local inSight = {}
+    local folder = F.mobFolder()
+    for _, part in ipairs(folder and folder:GetChildren() or {}) do
+        local si = part:FindFirstChild("SlotInfo")
+        if si and (part:GetAttribute("RareMutation") or F.sval(si, "Origin") == "Developer"
+            or F.sval(si, "OriginBuff") == "Mutated") then
+            inSight[F.sval(si, "Species") or part.Name] = true
+        end
+    end
+    for _, b in ipairs(rows) do
+        local st = Session.Board[b.row]
+        if not st then
+            st = { first = now, tries = 0, next = 0 }
+            Session.Board[b.row] = st
+        end
+        if not inSight[b.species] and st.tries < 3 and now - st.first < 900 and (peek or now >= st.next) then
+            return { search = true, id = b.row, species = b.species, wanted = "board: " .. b.species, board = st }
+        end
+    end
+    return nil
+end
+
+-- A wanted rare horse is alive in this server (announced, in sight, or on the board and not searched for
+-- yet): don't leave the server for anything else. One that can't be caught stops counting 15 min after it
+-- was first seen
 function F.rareUp()
     if not HuntCfg.Enabled then return false end
     local now = os.clock()
@@ -3198,13 +3302,110 @@ function F.rareUp()
     end
     local folder = F.mobFolder()
     for _, part in ipairs(folder and folder:GetChildren() or {}) do
-        local rare = part:GetAttribute("RareMutation")
-        if rare and WANTED[tostring(rare):lower()] and fresh(part:GetAttribute("ID")) then return true end
+        local ok, info = pcall(F.wildInfo, part)
+        if ok and info and info.wanted and (info.rare or info.eventHorse or info.mutated) and fresh(info.id) then
+            return true
+        end
     end
-    return false
+    return F.boardTarget(true) ~= nil
 end
 
-function F.findHuntTarget()
+-- Ask the game to stream in every spawn spot of the map (the character doesn't move), nearest first, and
+-- stop as soon as a wanted horse is in sight. A full pass takes a few seconds
+function F.searchMap(what)
+    local ms = workspace:FindFirstChild("MobSpawns")
+    if not ms then return nil end
+    local spots = {}
+    for _, d in ipairs(ms:GetChildren()) do
+        if d:IsA("BasePart") and d:GetAttribute("MobType") ~= "Peryton" and not d:GetAttribute("DoNotSpawnMobs") then
+            table.insert(spots, d.Position)
+        end
+    end
+    local r = F.root()
+    if r then
+        local me = r.Position
+        table.sort(spots, function(a, b) return (a - me).Magnitude < (b - me).Magnitude end)
+    end
+    setTask(string.format("Looking for a mutated %s (%d spawn spots)", tostring(what), #spots))
+    for i, p in ipairs(spots) do
+        if not alive() then return nil end
+        pcall(function() LocalPlayer:RequestStreamAroundAsync(p, 2) end)
+        if i % 4 == 0 or i == #spots then
+            local t = F.findHuntTarget(true)
+            if t then return t end
+        end
+    end
+    task.wait(1.5)
+    return F.findHuntTarget(true)
+end
+
+-- Trait list of a horse, as its info card shows it
+function F.traits(si)
+    local found, seen = {}, {}
+    for _, fname in ipairs({ "Cosmetics", "MiscCosmetics", "Patterns" }) do
+        local folder = si:FindFirstChild(fname)
+        for _, item in ipairs(folder and folder:GetChildren() or {}) do
+            local v
+            if item:IsA("StringValue") then
+                if item.Value ~= "" and item.Value ~= "Nothing" then v = item.Value end
+            elseif item:IsA("BoolValue") then
+                if item.Value then v = item.Name end
+            elseif not item:IsA("ValueBase") then
+                v = item.Name
+            end
+            if v and not seen[v] then
+                seen[v] = true
+                table.insert(found, v)
+            end
+        end
+    end
+    local text = #found > 0 and table.concat(found, ", ") or "None"
+    if #text > 350 then text = text:sub(1, 347) .. "..." end
+    return text
+end
+
+-- Webhook post when a wanted horse is first in sight (once per horse), before the catch post
+function F.alertSpawn(info)
+    local W = Config.Webhook
+    if type(W) ~= "table" or W.SpawnAlerts == false then return end
+    Session.Alerted = Session.Alerted or {}
+    if Session.Alerted[info.id] then return end
+    Session.Alerted[info.id] = true
+    local part = info.part
+    local si = part and part:FindFirstChild("SlotInfo")
+    local p = part and part.Position or Vector3.zero
+    local r = F.root()
+    local lasso = F.huntLasso(info.species)
+    local name = si and F.sval(si, "CustomName")
+    local muts = (info.mutations and #info.mutations > 0) and table.concat(info.mutations, ", ") or tostring(info.wanted)
+    log(string.format("spawn in sight: %s %s at %.0f, %.0f, %.0f", tostring(info.wanted), tostring(info.species), p.X, p.Y, p.Z))
+    webhook(string.format("%s %s spawned!", tostring(info.wanted), tostring(info.species)),
+        lasso and ("Going to catch it with a " .. lasso .. ".") or "No lasso on this account can tame it.",
+        info.eventHorse and 0x22C55E or 0xF59E0B,
+        {
+            { name = "Horse", value = (type(name) == "string" and name ~= "") and string.format('"%s" (%s)', name, tostring(info.species)) or tostring(info.species), inline = true },
+            { name = "Mutations", value = muts, inline = true },
+            { name = "Event species", value = info.event and "Yes" or "No", inline = true },
+            { name = "Size", value = tostring(si and F.sval(si, "SizeType") or "?"), inline = true },
+            { name = "Distance", value = r and string.format("%.0f studs", (r.Position - p).Magnitude) or "?", inline = true },
+            { name = "Server", value = F.inPrivate() and "Private" or "Public", inline = true },
+            { name = "Traits", value = si and F.traits(si) or "?", inline = false },
+            { name = "Position", value = string.format("%.0f, %.0f, %.0f", p.X, p.Y, p.Z), inline = false },
+        }, true)
+end
+
+function F.alertMissed(info, why)
+    local W = Config.Webhook
+    if type(W) ~= "table" or W.SpawnAlerts == false then return end
+    Session.MissAlerted = Session.MissAlerted or {}
+    if Session.MissAlerted[info.id] then return end
+    Session.MissAlerted[info.id] = true
+    webhook(string.format("Missed a %s %s", tostring(info.wanted), tostring(info.species or "")), why, 0xF43F5E,
+        { { name = "Server", value = F.inPrivate() and "Private" or "Public", inline = true } }, true)
+end
+
+-- noBoard: only horses in sight or announced (the map search uses this)
+function F.findHuntTarget(noBoard)
     if not HuntCfg.Enabled then return nil end
     local folder = F.mobFolder()
     local now = os.clock()
@@ -3216,7 +3417,7 @@ function F.findHuntTarget()
             local ok, info = pcall(F.wildInfo, part)
             if ok and info then
                 seen[info.id] = true
-                if info.wanted and not (HuntCfg.EventSpeciesOnly and not info.event)
+                if info.wanted and not (HuntCfg.EventSpeciesOnly and not (info.event or info.eventHorse))
                     and not ((Session.HuntBlacklist[info.id] or 0) > now) then
                     -- event species first
                     if not best or (info.event and not best.event) then best = info end
@@ -3224,7 +3425,10 @@ function F.findHuntTarget()
             end
         end
     end
-    if best then return best end
+    if best then
+        pcall(F.alertSpawn, best)
+        return best
+    end
     -- announced rare spawns that have not streamed in yet
     for _, r in ipairs(Session.RareFeed or {}) do
         if type(r) == "table" and r.Id ~= nil and typeof(r.Position) == "Vector3" and not seen[r.Id]
@@ -3232,6 +3436,7 @@ function F.findHuntTarget()
             return { feed = r, id = r.Id, wanted = tostring(r.Mutation) }
         end
     end
+    if not noBoard then return F.boardTarget() end
     return nil
 end
 
@@ -3264,6 +3469,24 @@ function F.huntOnce()
     if not target then return false end
     Session.HuntBlacklist = Session.HuntBlacklist or {}
     Status.Mode = "Hunting"
+    if target.search then
+        -- on the board but not in sight: stream in the spawn spots until it shows up
+        local st = target.board
+        st.tries = st.tries + 1
+        st.next = os.clock() + 60
+        local found = F.searchMap(target.species)
+        if not found then
+            if st.tries >= 3 and not st.reported then
+                st.reported = true
+                log("the board lists a mutated " .. tostring(target.species) .. " but it isn't near any spawn spot (searched 3 times)")
+                F.alertMissed({ id = target.id, wanted = "mutated", species = target.species },
+                    "It is on the server's board, but 3 searches of every spawn spot didn't find it.")
+            end
+            return true
+        end
+        log("found " .. tostring(found.wanted) .. " " .. tostring(found.species or "") .. " by searching the spawn spots")
+        target = found
+    end
     if target.feed then
         -- go where the server says it is and let it stream in
         setTask("Going to a " .. target.wanted .. " spawn")
@@ -3289,7 +3512,7 @@ function F.huntOnce()
         end
         found.wanted = found.wanted or target.wanted -- its mutation tag can arrive a moment after the horse
         target = found
-        if HuntCfg.EventSpeciesOnly and not target.event then
+        if HuntCfg.EventSpeciesOnly and not (target.event or target.eventHorse) then
             Session.HuntBlacklist[target.id] = os.clock() + 600
             return true
         end
@@ -3317,8 +3540,15 @@ function F.huntOnce()
         Session.HuntFails = Session.HuntFails or {}
         local n = (Session.HuntFails[target.id] or 0) + 1
         Session.HuntFails[target.id] = n
-        -- 4 failures on the same horse: someone else's personal spawn, or out of reach. Leave it 10 min
-        Session.HuntBlacklist[target.id] = os.clock() + ((res == "the horse disappeared" or n >= 4) and 600 or 20)
+        -- gone, or 4 failures on the same horse (out of reach): leave it 10 min. A lasso that wouldn't
+        -- equip: try again right away (the next pick skips that lasso after 3 misses)
+        local gone = res == "the horse disappeared"
+        local wait = (gone or n >= 4) and 600 or (tostring(res):find("couldn't equip", 1, true) and 2 or 20)
+        Session.HuntBlacklist[target.id] = os.clock() + wait
+        if wait == 600 then
+            F.alertMissed(target, gone and "It was gone before the tame finished: someone else caught it, or it ran off."
+                or ("Taming failed 4 times (" .. tostring(res) .. ")."))
+        end
     end
     return true
 end
@@ -3559,8 +3789,10 @@ do
     local folder = F.mobFolder()
     if folder then
         track(folder.ChildAdded:Connect(function(part)
-            task.defer(function()
-                if part.Parent and part:GetAttribute("RareMutation") then Session.HuntWake = true end
+            task.delay(0.5, function()
+                if not part.Parent then return end
+                local ok, info = pcall(F.wildInfo, part)
+                if ok and info and info.wanted then Session.HuntWake = true end
             end)
         end))
     end
@@ -3812,21 +4044,21 @@ local function loopPass()
             end
             return
         end
-        if inWinter and not F.wantWinter() then
-            F.leaveWinter(F.needFarm() and "farming coins and Rainbow Lassos first (main realm)"
-                or (EventCfg.StayInRealm and "the event is over or turned off" or "event lassos done"))
-            return
-        end
-
         if F.skipTutorial() then return end
         if not F.tutorialDone() then
             setTask("Tutorial not finished (AutoSkipTutorial is off)")
         end
         if Status.Mode == "Starting" then Status.Mode = "Busy" end
 
-        -- a wanted rare horse comes before everything else
+        -- a wanted rare horse comes before everything else (leaving the Christmas Realm too)
         Session.HuntWake = false
         if F.huntStep() then return end
+
+        if inWinter and not F.wantWinter() then
+            F.leaveWinter(F.needFarm() and "farming coins and Rainbow Lassos first (main realm)"
+                or (EventCfg.StayInRealm and "the event is over or turned off" or "event lassos done"))
+            return
+        end
 
         -- another configured account ranked above us is here: leave
         if Session.CheckShare or os.clock() - (Session.LastShareCheck or 0) > 30 then
