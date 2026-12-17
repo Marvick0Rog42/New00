@@ -1,4 +1,4 @@
--- f6
+-- ig
 local PRIVATE_HELPER = [==[
 if game.GameId ~= 0 and game.GameId ~= 5422546686 then return end
 local g = (getgenv and getgenv()) or _G
@@ -960,6 +960,23 @@ M.PlayerWrapper = mod("PlayerWrapper")
 do
     local ok, td = pcall(function() return TeleportService:GetLocalPlayerTeleportData() end)
     F.arrivedByAFKMove = ok and type(td) == "table" and td.antiAFK == true
+    -- Some hosts (W Service) follow the AFK move with a join of their own, which drops the teleport data.
+    -- Then it counts as private when this server was already known as one, or when we got here within
+    -- 3 min of asking for the move (not by a hop of ours) and are alone in it
+    if not F.arrivedByAFKMove then
+        local tried = tonumber(State.PrivateTriedAt) or 0
+        if State.PrivateJob == game.JobId then
+            F.arrivedByAFKMove = true
+        elseif State.PrivateTriedJob and State.PrivateTriedJob ~= game.JobId and os.time() - tried < 180
+            and (tonumber(State.LastHop) or 0) < tried and #Players:GetPlayers() <= 1 then
+            F.arrivedByAFKMove = true
+            F.privateByGuess = true
+        end
+    end
+    if F.arrivedByAFKMove and State.PrivateJob ~= game.JobId then
+        State.PrivateJob = game.JobId
+        saveState()
+    end
 end
 
 local madeWrapper, bootShown, wrapperRetryAt = false, nil, nil
@@ -3404,6 +3421,91 @@ function F.alertMissed(info, why)
         { { name = "Server", value = F.inPrivate() and "Private" or "Public", inline = true } }, true)
 end
 
+-- Board posts, like the Mut Tracker: one when a "Mutation" row shows up on the server's board, one when it
+-- goes away without this account catching it. Once per server and horse, also across restarts
+function F.specialInSight()
+    local seen = {}
+    local folder = F.mobFolder()
+    for _, part in ipairs(folder and folder:GetChildren() or {}) do
+        local si = part:FindFirstChild("SlotInfo")
+        if si and (part:GetAttribute("RareMutation") or F.sval(si, "Origin") == "Developer"
+            or F.sval(si, "OriginBuff") == "Mutated") then
+            seen[F.sval(si, "Species") or part.Name] = true
+        end
+    end
+    return seen
+end
+
+function F.boardWatch()
+    local W = Config.Webhook
+    if type(W) ~= "table" or W.SpawnAlerts == false then return end
+    Session.BoardSeen = Session.BoardSeen or {}
+    State.BoardPosted = type(State.BoardPosted) == "table" and State.BoardPosted or {}
+    local now = os.clock()
+    local rows = F.boardRows()
+    local inSight = F.specialInSight()
+    -- keyed by species (+ a count for two of the same), not by the row, in case the game rebuilds the rows
+    local here, list, count = {}, {}, {}
+    for _, b in ipairs(rows) do
+        local age = b.row:FindFirstChild("Age", true)
+        age = (age and age:IsA("TextLabel") and age.Text ~= "") and age.Text or nil
+        b.label = b.species .. (age and (" (Age " .. age .. ")") or "")
+        count[b.species] = (count[b.species] or 0) + 1
+        b.key = b.species .. "#" .. count[b.species]
+        table.insert(list, b.label)
+    end
+    local boardText = #list > 0 and table.concat(list, ", ") or "-"
+    for _, b in ipairs(rows) do
+        here[b.key] = true
+        local st = Session.BoardSeen[b.key]
+        if st then st.missing = nil end
+        if not st then
+            st = { species = b.species, label = b.label, at = now }
+            Session.BoardSeen[b.key] = st
+            local key = game.JobId .. "|" .. b.key
+            if not State.BoardPosted[key] then
+                State.BoardPosted[key] = os.time()
+                for k, t in pairs(State.BoardPosted) do
+                    if os.time() - (tonumber(t) or 0) > 3600 then State.BoardPosted[k] = nil end
+                end
+                saveState()
+                local doing = not HuntCfg.Enabled and "Hunting is off."
+                    or (inSight[b.species] and "It is in sight: going to catch it."
+                    or (HuntCfg.SearchMap ~= false and "Not in sight yet: searching the spawn spots for it."
+                    or "Not in sight yet."))
+                log("board: mutated " .. b.label .. " spawned")
+                webhook("Mutation on the board: " .. b.label,
+                    "The server's board lists a mutated **" .. b.label .. "**. " .. doing, 0x38BDF8,
+                    {
+                        { name = "Board", value = boardText, inline = false },
+                        { name = "In sight", value = inSight[b.species] and "Yes" or "No", inline = true },
+                        { name = "Server", value = F.inPrivate() and "Private" or "Public", inline = true },
+                    }, true)
+            end
+        end
+        if inSight[b.species] then st.sighted = true end
+    end
+    for key, st in pairs(Session.BoardSeen) do
+        if not here[key] then st.missing = st.missing or now end
+        if st.missing and now - st.missing > 10 then
+            Session.BoardSeen[key] = nil
+            local c = Session.LastCatch
+            local caught = c and c.species == st.species and c.at >= st.at
+            if not caught then
+                log("board: " .. st.label .. " is gone, not caught by this account")
+                webhook("Gone from the board: " .. st.label,
+                    "It left the board without this account catching it (another player caught it, or it despawned).",
+                    0x94A3B8,
+                    {
+                        { name = "Was in sight", value = st.sighted and "Yes" or "No", inline = true },
+                        { name = "On the board for", value = string.format("%d min", math.floor((now - st.at) / 60 + 0.5)), inline = true },
+                        { name = "Server", value = F.inPrivate() and "Private" or "Public", inline = true },
+                    }, true)
+            end
+        end
+    end
+end
+
 -- noBoard: only horses in sight or announced (the map search uses this)
 function F.findHuntTarget(noBoard)
     if not HuntCfg.Enabled then return nil end
@@ -3444,6 +3546,7 @@ function F.onCatch(info, slot, lasso)
     local mutation = info.wanted or tostring(info.rare)
     local entry = { species = info.species, mutation = mutation, event = info.event, at = os.time(), slot = slot.Name }
     table.insert(State.Caught, entry)
+    Session.LastCatch = { species = info.species, at = os.clock() }
     State.Protected[slot.Name] = true
     if info.event and Config.PrivateAfterEventCatch then State.GoPrivate = true end
     saveState()
@@ -3750,7 +3853,7 @@ function F.ensurePrivate()
     if not (AFK and AFK:IsA("RemoteEvent")) then return end
     -- landed back in a public server soon after an attempt from another server = bounced back
     if State.PrivateTriedJob and State.PrivateTriedJob ~= game.JobId
-        and os.time() - (tonumber(State.PrivateTriedAt) or 0) < 300 then
+        and os.time() - (tonumber(State.PrivateTriedAt) or 0) < 420 then
         State.PrivateFails = (tonumber(State.PrivateFails) or 0) + 1
     end
     if (tonumber(State.PrivateFails) or 0) >= 3 then
@@ -3806,6 +3909,14 @@ task.spawn(function()
     while alive() do
         pcall(F.refreshStatus)
         task.wait(2)
+    end
+end)
+
+task.spawn(function()
+    task.wait(5)
+    while alive() do
+        pcall(F.boardWatch)
+        task.wait(3)
     end
 end)
 
@@ -4011,7 +4122,8 @@ end
 
 Session.Started = true
 Session.EnteredServer = os.clock()
-log("started", Config.DryRun and "(dry run)" or "", "place", game.PlaceId, F.inPrivate() and "private" or "public")
+log("started", Config.DryRun and "(dry run)" or "", "place", game.PlaceId, F.inPrivate() and "private" or "public",
+    F.privateByGuess and "(arrived by the AFK move, no teleport data)" or "")
 if F.inPrivate() and State.GoPrivate then
     webhook("Moved to a private server", "Continuing in a private server after an event-species catch.", 0x34D399)
 end
