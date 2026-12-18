@@ -1,4 +1,4 @@
--- si
+-- idk
 local PRIVATE_HELPER = [==[
 if game.GameId ~= 0 and game.GameId ~= 5422546686 then return end
 local g = (getgenv and getgenv()) or _G
@@ -1062,38 +1062,47 @@ function F.eventLassoCount()
     return n
 end
 
--- Lasso for a rare spawn: event species -> event lassos first, then Master. Normal species ->
--- Rainbow, then any other owned lasso, Master only when allowed.
-function F.huntLasso(species)
-    local event = F.isEventSpecies(species)
-    local best, bestPts
-    local candidates = {}
-    if event then
-        for _, n in ipairs(EVENT_LASSOS) do table.insert(candidates, n) end
-    else
-        -- normal species: never spend an event-tier lasso, those are kept for event species
-        table.insert(candidates, "RainbowLasso")
-        for name in pairs(LASSOS) do
-            if name ~= "RainbowLasso" and not IS_EVENT_LASSO[name] then table.insert(candidates, name) end
-        end
+-- Can this lasso snap on this species (it is used up, and a WesternLasso on a Saurequine never got a
+-- throw counted)? Rainbow, Master and event lassos never snap on the species they can tame
+function F.canSnap(species, lasso)
+    local ok, r = pcall(M.TameUtils.CanToolSnap, species, lasso)
+    return ok and r == true
+end
+
+-- Lasso for a rare spawn:
+--   event species or the event's special horse -> event lassos only (strongest owned), then Master
+--   any other mutated horse -> RainbowLasso only; Master if allowed; with neither left, the strongest
+--   other lasso that can't snap, so the horse isn't let go
+function F.huntLasso(species, info)
+    local function usable(name)
+        return F.itemCount(name) > 0 and F.canUse(species, name) and not F.lassoBad(name)
     end
-    -- strongest lasso that can tame it; on a tie the cheaper one, so Rainbows (200) are kept for
-    -- species the farm lassos can't tame
-    local bestPrice
-    for _, name in ipairs(candidates) do
-        if F.itemCount(name) > 0 and F.canUse(species, name) and not F.lassoBad(name) then
-            local pts = F.points(species, name)
-            local price = F.lassoPrice(name) or 1000
-            if not bestPts or pts > bestPts or (pts == bestPts and price < bestPrice) then
-                best, bestPts, bestPrice = name, pts, price
+    local event = F.isEventSpecies(species) or (type(info) == "table" and info.eventHorse == true)
+    if event then
+        local best, bestPts
+        for _, n in ipairs(EVENT_LASSOS) do
+            if usable(n) then
+                local pts = F.points(species, n)
+                if not bestPts or pts > bestPts then best, bestPts = n, pts end
+            end
+        end
+        if best then return best end
+        if usable("MasterLasso") then return "MasterLasso" end
+        if F.isEventSpecies(species) then return nil end
+        -- the special horse is a normal species: a Rainbow still tames it
+    end
+    if usable("RainbowLasso") then return "RainbowLasso" end
+    if LassoCfg.MasterOnNormal and usable("MasterLasso") then return "MasterLasso" end
+    local best, bestPts, bestSnap
+    for name in pairs(LASSOS) do
+        if name ~= "MasterLasso" and not IS_EVENT_LASSO[name] and usable(name) then
+            local pts, snap = F.points(species, name), F.canSnap(species, name)
+            if not best or (bestSnap and not snap) or (snap == bestSnap and pts > bestPts) then
+                best, bestPts, bestSnap = name, pts, snap
             end
         end
     end
-    if best then return best end
-    if (event or LassoCfg.MasterOnNormal) and F.itemCount("MasterLasso") > 0 and F.canUse(species, "MasterLasso") then
-        return "MasterLasso"
-    end
-    return nil
+    return best
 end
 
 function F.buyItem(name, amount)
@@ -1349,7 +1358,8 @@ function F.tame(info, lasso, lassoFn, timeout)
     local before = F.snapshot()
     local t0 = os.clock()
     F.waitBeforeGoing(part.Position)
-    if HuntCfg.TameWhileRiding ~= false and not Config.DryRun and not F.ridingModel() then
+    if HuntCfg.TameWhileRiding ~= false and not Config.DryRun and not F.ridingModel()
+        and os.clock() > (Session.NoRideTameUntil or 0) then
         if F.mountHorse() then
             task.wait(0.5)
         elseif not Session.RideWarned then
@@ -1357,8 +1367,14 @@ function F.tame(info, lasso, lassoFn, timeout)
             log("no horse could be ridden: taming on foot")
         end
     end
+    local far = F.root() and (F.root().Position - part.Position).Magnitude > 300
     F.moveNear(part.Position)
     task.wait(0.3)
+    if far then
+        -- long jump: give the server a moment to see us there, then settle right next to it
+        task.wait(0.7)
+        F.moveNear(part.Position, 10)
+    end
     if not F.equip(lasso) then
         F.equipFailed(lasso)
         return "couldn't equip " .. lasso
@@ -1402,6 +1418,16 @@ function F.tame(info, lasso, lassoFn, timeout)
     end
     local lastFire = os.clock()
     local lastStart = os.clock()
+    -- progress check: a tame starts at the species' start points (1/20 on a Saurequine). If throws go
+    -- out and the bar doesn't move, the server isn't counting them (it sees us 200+ studs away, which
+    -- happened after a long jump while riding): get off the horse, move right next to it, start again
+    local function progress()
+        local h = part.Parent and part:GetAttribute("TamingHealth")
+        return typeof(h) == "Vector3" and (h.X + h.Z) or nil
+    end
+    local lastHp = progress() or 0
+    local lastGain = os.clock()
+    local throws, resyncs = 0, 0
     while alive() and os.clock() - t0 < (timeout or 60) do
         task.wait(0.1)
         local slot = F.newSlotSince(before, info.species)
@@ -1429,6 +1455,29 @@ function F.tame(info, lasso, lassoFn, timeout)
             end
             return "the horse disappeared"
         end
+        local cur = progress()
+        if cur and cur > lastHp then
+            lastGain, throws = os.clock(), 0
+        end
+        if cur then lastHp = cur end
+        if throws >= 4 and os.clock() - lastGain > 5 and part.Parent then
+            resyncs = resyncs + 1
+            local riding = F.ridingModel() ~= nil
+            log(string.format("tame: %d throws didn't count (bar %s) - %s, moving next to it, starting again (%d)",
+                throws, tostring(cur), riding and "getting off the horse" or "on foot", resyncs))
+            if riding then
+                F.dismount()
+                Session.NoRideTameUntil = os.clock() + 1800
+                task.wait(0.8)
+            end
+            F.moveNear(part.Position, 6)
+            task.wait(0.7)
+            F.moveNear(part.Position, 6)
+            F.equip(lasso)
+            fire("BeginAggro")
+            lastStart, lastGain, throws = os.clock(), os.clock(), 0
+            task.wait(0.6)
+        end
         if os.clock() - lastFire >= F.interval(lasso) then
             local r = F.root()
             if r and (r.Position - part.Position).Magnitude > 60 then F.moveNear(part.Position) end
@@ -1442,6 +1491,7 @@ function F.tame(info, lasso, lassoFn, timeout)
             if not held or held.Name ~= lasso then F.equip(lasso) end
             fire("SuccessfulFeed")
             lastFire = os.clock()
+            throws = throws + 1
         end
     end
     local h = part.Parent and part:GetAttribute("TamingHealth")
@@ -3183,7 +3233,7 @@ function F.alertSpawn(info)
     local si = part and part:FindFirstChild("SlotInfo")
     local p = part and part.Position or Vector3.zero
     local r = F.root()
-    local lasso = F.huntLasso(info.species)
+    local lasso = F.huntLasso(info.species, info)
     local name = si and F.sval(si, "CustomName")
     local muts = (info.mutations and #info.mutations > 0) and table.concat(info.mutations, ", ") or tostring(info.wanted)
     log(string.format("spawn in sight: %s %s at %.0f, %.0f, %.0f", tostring(info.wanted), tostring(info.species), p.X, p.Y, p.Z))
@@ -3442,7 +3492,7 @@ function F.huntOnce()
             return true
         end
     end
-    local lasso = F.huntLasso(target.species)
+    local lasso = F.huntLasso(target.species, target)
     if not lasso then
         setTask(string.format("%s %s spawned but no lasso can tame it", target.wanted, target.species))
         Session.HuntBlacklist[target.id] = os.clock() + 120
@@ -3460,7 +3510,7 @@ function F.huntOnce()
         return true
     end
     setTask(string.format("Catching %s %s with %s", target.wanted, target.species, lasso))
-    local res, slot, used = F.tame(target, lasso, function(i) return F.huntLasso(i.species) end, 170)
+    local res, slot, used = F.tame(target, lasso, function(i) return F.huntLasso(i.species, i) end, 170)
     if res == "ok" and slot then
         local r = F.root()
         Session.LastTame = { t = os.clock(), pos = r and r.Position or target.part.Position }
