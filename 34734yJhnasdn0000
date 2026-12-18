@@ -1,4 +1,4 @@
--- nah
+-- si
 local PRIVATE_HELPER = [==[
 if game.GameId ~= 0 and game.GameId ~= 5422546686 then return end
 local g = (getgenv and getgenv()) or _G
@@ -2492,7 +2492,11 @@ function F.wantWinter()
     if F.needFarm() then return false end
     local stay = EventCfg.StayInRealm and not (State.GoPrivate and Config.PrivateAfterEventCatch and Config.PrivateServer ~= false)
     if stay then return true end
-    return F.eventLassoCount() < (tonumber(LassoCfg.Event) or 0)
+    -- in a private server it stays and keeps hunting: a top-up trip only once no event lasso is left
+    -- (one is enough for the next event species). Every trip means leaving and coming back
+    local need = tonumber(LassoCfg.Event) or 0
+    if F.inPrivate() and not F.inWinter() then need = math.min(need, 1) end
+    return F.eventLassoCount() < need
 end
 
 -- Main realm -> Christmas Realm through its portal. The game refuses this trip from a private
@@ -3363,7 +3367,10 @@ function F.onCatch(info, slot, lasso)
     table.insert(State.Caught, entry)
     Session.LastCatch = { species = info.species, at = os.clock() }
     State.Protected[slot.Name] = true
-    if info.event and Config.PrivateAfterEventCatch then State.GoPrivate = true end
+    if info.event and Config.PrivateAfterEventCatch then
+        State.GoPrivate = true
+        State.PrivateAnnounced = nil
+    end
     saveState()
     log("CAUGHT", mutation, info.species, "with", lasso)
     webhook(
@@ -3956,7 +3963,10 @@ Session.Started = true
 Session.EnteredServer = os.clock()
 log("started", Config.DryRun and "(dry run)" or "", "place", game.PlaceId, F.inPrivate() and "private" or "public",
     F.privateByGuess and "(arrived by the AFK move, no teleport data)" or "")
-if F.inPrivate() and State.GoPrivate then
+-- once per catch, not on every restart or return
+if F.inPrivate() and State.GoPrivate and not State.PrivateAnnounced then
+    State.PrivateAnnounced = true
+    saveState()
     webhook("Moved to a private server", "Continuing in a private server after an event-species catch.", 0x34D399)
 end
 
