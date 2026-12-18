@@ -1,4 +1,4 @@
--- idontg
+-- nah
 local PRIVATE_HELPER = [==[
 if game.GameId ~= 0 and game.GameId ~= 5422546686 then return end
 local g = (getgenv and getgenv()) or _G
@@ -1372,12 +1372,51 @@ function F.tame(info, lasso, lassoFn, timeout)
         local te = part:FindFirstChild("TameEvent")
         if te then te:FireServer(action) end
     end
-    fire("BeginAggro")
+    -- The server only starts a tame when it sees us within 200 studs. Right after a long move it can
+    -- still have the old position (slow clients), and every throw after an ignored start does nothing.
+    -- So: start, check that the horse says we are taming it, else move closer and start again
+    local me = LocalPlayer.UserId
+    local function tamer() return part:GetAttribute("TamingId") end
+    local started = false
+    for try = 1, 8 do
+        if not part.Parent or not alive() then break end
+        fire("BeginAggro")
+        local tw = os.clock()
+        while os.clock() - tw < 1.5 and part.Parent do
+            if tamer() == me then started = true break end
+            task.wait(0.1)
+        end
+        if started then break end
+        local who = tamer()
+        if who and who ~= me and (part:GetAttribute("TamingTimerEnd") or 0) > workspace:GetServerTimeNow() then
+            return "another player (" .. tostring(who) .. ") is taming it"
+        end
+        F.moveNear(part.Position, 8)
+        task.wait(0.5)
+        if not F.equip(lasso) then return "couldn't equip " .. lasso end
+    end
+    if not started and part.Parent then
+        local slot = F.newSlotSince(before, info.species)
+        if slot then return "ok", slot, lasso end
+        return "the server didn't start the tame (8 tries)"
+    end
     local lastFire = os.clock()
+    local lastStart = os.clock()
     while alive() and os.clock() - t0 < (timeout or 60) do
         task.wait(0.1)
         local slot = F.newSlotSince(before, info.species)
         if slot then return "ok", slot, lasso end
+        -- the tame ran out (the game's timer) or was reset: start it again
+        if part.Parent and tamer() ~= me and os.clock() - lastStart > 1.5 then
+            local who = tamer()
+            if who and who ~= me and (part:GetAttribute("TamingTimerEnd") or 0) > workspace:GetServerTimeNow() then
+                return "another player (" .. tostring(who) .. ") is taming it"
+            end
+            local r = F.root()
+            if r and (r.Position - part.Position).Magnitude > 40 then F.moveNear(part.Position, 8) end
+            fire("BeginAggro")
+            lastStart = os.clock()
+        end
         if Session.FarmTaming and Session.HuntWake then return "a rare horse spawned" end
         if not part.Parent then
             -- tamed: on a busy client the new horse can take several seconds to show up in the stable
@@ -1405,7 +1444,8 @@ function F.tame(info, lasso, lassoFn, timeout)
             lastFire = os.clock()
         end
     end
-    return "timed out"
+    local h = part.Parent and part:GetAttribute("TamingHealth")
+    return "timed out" .. (typeof(h) == "Vector3" and string.format(" at %d/%d", h.X, h.Y) or "")
 end
 
 -- Status refresh
@@ -3253,6 +3293,34 @@ function F.boardWatch()
     end
 end
 
+-- Room in the stables for one more horse. A full stable still "tames" a horse: it vanishes and you get
+-- nothing (the server only shows "MaxHorses"). Farm-tamed horses are sold first to make room
+function F.stableRoom()
+    local ok, room = pcall(function() return PW:CanGiveItem("Animals") end)
+    if not ok or room == true then return true end
+    pcall(F.sellFarmed)
+    ok, room = pcall(function() return PW:CanGiveItem("Animals") end)
+    return not ok or room == true
+end
+
+function F.stableCount()
+    local folder = F.animals()
+    local n = folder and #folder:GetChildren() or 0
+    local ok, lim = pcall(function() local l = PW:GetItemLimit("Animals") return l:GetLimit() end)
+    return n, (ok and tonumber(lim)) or "?"
+end
+
+-- once per 6 h per account (also across restarts)
+function F.warnStableFull(why)
+    local n, lim = F.stableCount()
+    log(string.format("stables full (%s/%s): %s", tostring(n), tostring(lim), why))
+    if os.time() - (tonumber(State.StableWarnAt) or 0) < 21600 then return end
+    State.StableWarnAt = os.time()
+    saveState()
+    webhook("Stables are full", why .. " Sell or release a horse so the next mutation can be caught.", 0xF43F5E,
+        { { name = "Horses", value = string.format("%s/%s", tostring(n), tostring(lim)), inline = true } })
+end
+
 -- noBoard: only horses in sight or announced (the map search uses this)
 function F.findHuntTarget(noBoard)
     if not HuntCfg.Enabled then return nil end
@@ -3378,6 +3446,12 @@ function F.huntOnce()
         end
         return true
     end
+    if not F.stableRoom() then
+        setTask(string.format("%s %s spawned but the stables are full", target.wanted, target.species))
+        Session.HuntBlacklist[target.id] = os.clock() + 60
+        F.warnStableFull(string.format("A %s %s spawned and can't be caught.", target.wanted, target.species))
+        return true
+    end
     setTask(string.format("Catching %s %s with %s", target.wanted, target.species, lasso))
     local res, slot, used = F.tame(target, lasso, function(i) return F.huntLasso(i.species) end, 170)
     if res == "ok" and slot then
@@ -3395,6 +3469,12 @@ function F.huntOnce()
         local gone = res == "the horse disappeared"
         local wait = (gone or n >= 4) and 600 or (tostring(res):find("couldn't equip", 1, true) and 2 or 20)
         Session.HuntBlacklist[target.id] = os.clock() + wait
+        if n == 1 and wait ~= 600 and type(Config.Webhook) == "table" and Config.Webhook.SpawnAlerts ~= false then
+            webhook(string.format("Catch attempt failed: %s %s", tostring(target.wanted), tostring(target.species)),
+                "Trying again. Reason: " .. tostring(res), 0xF59E0B,
+                { { name = "Lasso", value = tostring(lasso), inline = true },
+                  { name = "Server", value = F.inPrivate() and "Private" or "Public", inline = true } }, true)
+        end
         if wait == 600 then
             F.alertMissed(target, gone and "It was gone before the tame finished: someone else caught it, or it ran off."
                 or ("Taming failed 4 times (" .. tostring(res) .. ")."))
@@ -3661,8 +3741,13 @@ end)
 
 task.spawn(function()
     task.wait(5)
+    local lastStable = 0
     while alive() do
         pcall(F.boardWatch)
+        if HuntCfg.Enabled and os.clock() - lastStable > 120 then
+            lastStable = os.clock()
+            if not F.stableRoom() then pcall(F.warnStableFull, "No room for a caught mutation.") end
+        end
         task.wait(3)
     end
 end)
