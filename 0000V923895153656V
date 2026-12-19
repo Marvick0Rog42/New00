@@ -1,4 +1,4 @@
--- iod
+-- mm
 local PRIVATE_HELPER = [==[
 if game.GameId ~= 0 and game.GameId ~= 5422546686 then return end
 local g = (getgenv and getgenv()) or _G
@@ -1337,6 +1337,20 @@ function F.huntLasso(species, info)
         end
     end
     return best
+end
+
+-- huntLasso, and when it finds none: try to buy one on the spot (a Snow Lasso with Bells for an event
+-- horse, Rainbows with coins for the rest), then pick again
+function F.huntLassoOrBuy(species, info)
+    local l = F.huntLasso(species, info)
+    if l or Config.DryRun then return l end
+    local event = F.isEventSpecies(species) or (type(info) == "table" and info.eventHorse == true)
+    if event then
+        if F.eventLassoCount() == 0 then pcall(F.buyEventLassos) end
+    elseif F.itemCount("RainbowLasso") == 0 then
+        pcall(F.buyRainbows)
+    end
+    return F.huntLasso(species, info)
 end
 
 function F.buyItem(name, amount)
@@ -3486,7 +3500,7 @@ function F.alertSpawn(info)
     local si = part and part:FindFirstChild("SlotInfo")
     local p = part and part.Position or Vector3.zero
     local r = F.root()
-    local lasso = F.huntLasso(info.species, info)
+    local lasso = F.huntLassoOrBuy(info.species, info)
     local name = si and F.sval(si, "CustomName")
     local muts = (info.mutations and #info.mutations > 0) and table.concat(info.mutations, ", ") or tostring(info.wanted)
     log(string.format("spawn in sight: %s %s at %.0f, %.0f, %.0f", tostring(info.wanted), tostring(info.species), p.X, p.Y, p.Z))
@@ -3517,6 +3531,8 @@ end
 
 -- Board posts, like the Mut Tracker: one when a "Mutation" row shows up on the server's board, one when it
 -- goes away without this account catching it. Once per server and horse, also across restarts
+-- species -> true (wanted, or its mutation isn't known yet) or "other" (a mutation we don't hunt:
+-- GlowNose, Frost, NorthStar... since the Christmas update those spawn too)
 function F.specialInSight()
     local seen = {}
     local folder = F.mobFolder()
@@ -3524,7 +3540,19 @@ function F.specialInSight()
         local si = part:FindFirstChild("SlotInfo")
         if si and (part:GetAttribute("RareMutation") or F.sval(si, "Origin") == "Developer"
             or F.sval(si, "OriginBuff") == "Mutated") then
-            seen[F.sval(si, "Species") or part.Name] = true
+            local sp = F.sval(si, "Species") or part.Name
+            local rare = part:GetAttribute("RareMutation")
+            local muts = F.mutationsOf(si)
+            local want = F.sval(si, "Origin") == "Developer" or (rare ~= nil and WANTED[tostring(rare):lower()] == true)
+            for _, m in ipairs(muts) do
+                if WANTED[tostring(m):lower()] then want = true end
+            end
+            local known = rare ~= nil or #muts > 0
+            if want or not known then
+                seen[sp] = true
+            elseif seen[sp] == nil then
+                seen[sp] = "other"
+            end
         end
     end
     return seen
@@ -3563,10 +3591,15 @@ function F.boardWatch()
                     if os.time() - (tonumber(t) or 0) > 3600 then State.BoardPosted[k] = nil end
                 end
                 saveState()
+                if inSight[b.species] == "other" then
+                    st.other = true
+                    log("board: " .. b.label .. " has a mutation that isn't hunted: no post")
+                end
                 local doing = not HuntCfg.Enabled and "Hunting is off."
                     or (inSight[b.species] and "It is in sight: going to catch it."
                     or (HuntCfg.SearchMap ~= false and "Not in sight yet: searching the spawn spots for it."
                     or "Not in sight yet."))
+                if not st.other then
                 log("board: mutated " .. b.label .. " spawned")
                 webhook("Mutation on the board: " .. b.label,
                     "The server's board lists a mutated **" .. b.label .. "**. " .. doing, 0x38BDF8,
@@ -3575,8 +3608,10 @@ function F.boardWatch()
                         { name = "In sight", value = inSight[b.species] and "Yes" or "No", inline = true },
                         { name = "Server", value = F.inPrivate() and "Private" or "Public", inline = true },
                     }, true)
+                end
             end
         end
+        if inSight[b.species] == "other" then st.other = true end
         if inSight[b.species] then st.sighted = true end
     end
     for key, st in pairs(Session.BoardSeen) do
@@ -3585,7 +3620,7 @@ function F.boardWatch()
             Session.BoardSeen[key] = nil
             local c = Session.LastCatch
             local caught = c and c.species == st.species and c.at >= st.at
-            if not caught then
+            if not caught and not st.other then
                 log("board: " .. st.label .. " is gone, not caught by this account")
                 webhook("Gone from the board: " .. st.label,
                     "It left the board without this account catching it (another player caught it, or it despawned).",
@@ -3745,14 +3780,17 @@ function F.huntOnce()
             return true
         end
     end
-    local lasso = F.huntLasso(target.species, target)
+    local lasso = F.huntLassoOrBuy(target.species, target)
     if not lasso then
         setTask(string.format("%s %s spawned but no lasso can tame it", target.wanted, target.species))
         Session.HuntBlacklist[target.id] = os.clock() + 120
         if not Session.NoLassoWarned then
             Session.NoLassoWarned = true
-            webhook("Missed a mutation (no lasso)", string.format("A %s %s spawned but this account has no lasso that can tame it.",
-                target.wanted, target.species), 0xF43F5E)
+            local ev = F.isEventSpecies(target.species) or target.eventHorse == true
+            webhook("Missed a mutation (no lasso)", string.format("A %s %s spawned but this account has no lasso that can tame it.%s",
+                target.wanted, target.species,
+                ev and " Event horses need an event lasso (Snow Lasso) or a Master Lasso, and a Snow Lasso couldn't be bought (not enough Bells)." or ""),
+                0xF43F5E)
         end
         return true
     end
