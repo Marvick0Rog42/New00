@@ -1,4 +1,4 @@
--- hm
+-- 023
 local PRIVATE_HELPER = [==[
 if game.GameId ~= 0 and game.GameId ~= 5422546686 then return end
 local g = (getgenv and getgenv()) or _G
@@ -214,8 +214,29 @@ for i, name in ipairs(MUTATION_ROWS) do
     Status.Rows[i] = { name = name, state = WANTED[name:lower()] and "Watching" or "Off", good = false }
 end
 
+-- Recent log lines and status changes (marked ~), sent along with every missed / failed catch post
+Session.LogBuf = {}
+function F.bufLine(s)
+    local buf = Session.LogBuf
+    table.insert(buf, os.date("%H:%M:%S") .. " " .. tostring(s))
+    if #buf > 150 then table.remove(buf, 1) end
+end
+-- a status that only changed its numbers (timers, counts) replaces its last line instead of adding one
+function F.bufStatus(text)
+    local shape = text:gsub("%d", "")
+    local buf = Session.LogBuf
+    if Session.LastStatusShape == shape and #buf > 0 and buf[#buf] == Session.LastStatusLine then
+        buf[#buf] = os.date("%H:%M:%S") .. " ~ " .. text
+    else
+        F.bufLine("~ " .. text)
+    end
+    Session.LastStatusShape, Session.LastStatusLine = shape, buf[#buf]
+end
+
 local function setTask(text)
-    Status.Task = tostring(text)
+    text = tostring(text)
+    if text ~= Status.Task then F.bufStatus(text) end
+    Status.Task = text
 end
 
 local function fmt(n)
@@ -450,6 +471,9 @@ end
 
 local function log(...)
     print("[HorseLife]", ...)
+    local parts = {}
+    for i = 1, select("#", ...) do parts[i] = tostring((select(i, ...))) end
+    F.bufLine(table.concat(parts, " "))
 end
 
 local STATE_PATH = "HorseLifeHunter_" .. tostring(LocalPlayer.UserId) .. ".json"
@@ -497,7 +521,7 @@ task.spawn(function()
     end
 end)
 
-local function webhook(title, description, color, fields, noMention)
+local function webhook(title, description, color, fields, noMention, logText)
     local W = Config.Webhook
     if not (type(W) == "table" and W.Enabled and type(W.URL) == "string" and W.URL:find("^https?://")) then return end
     if not httpRequest then return end
@@ -514,6 +538,9 @@ local function webhook(title, description, color, fields, noMention)
             timestamp = DateTime.now():ToIsoDate(),
         } },
     }
+    if type(logText) == "string" and logText ~= "" then
+        table.insert(body.embeds, { title = "What it was doing", description = logText, color = 0x64748B })
+    end
     if not noMention and type(W.Mention) == "string" and W.Mention ~= "" then body.content = W.Mention end
     webSend({
         Url = W.URL,
@@ -1382,6 +1409,12 @@ function F.tame(info, lasso, lassoFn, timeout)
         end
     end
     local far = F.root() and (F.root().Position - part.Position).Magnitude > 300
+    if info.wanted then
+        local r0 = F.root()
+        log(string.format("tame: %s %s with %s (x%d), %s studs away%s", tostring(info.wanted), tostring(info.species),
+            tostring(lasso), F.itemCount(lasso), r0 and string.format("%.0f", (r0.Position - part.Position).Magnitude) or "?",
+            F.ridingModel() and ", riding" or ", on foot"))
+    end
     F.moveNear(part.Position)
     task.wait(0.3)
     if far then
@@ -1417,6 +1450,11 @@ function F.tame(info, lasso, lassoFn, timeout)
             task.wait(0.1)
         end
         if started then break end
+        if info.wanted then
+            local r1 = F.root()
+            log(string.format("tame: the server didn't start it (try %d, %s studs, horse there: %s)", try,
+                r1 and string.format("%.0f", (r1.Position - part.Position).Magnitude) or "?", tostring(part.Parent ~= nil)))
+        end
         local who = tamer()
         if who and who ~= me and (part:GetAttribute("TamingTimerEnd") or 0) > workspace:GetServerTimeNow() then
             return "another player (" .. tostring(who) .. ") is taming it"
@@ -1442,6 +1480,8 @@ function F.tame(info, lasso, lassoFn, timeout)
     local lastHp = progress() or 0
     local lastGain = os.clock()
     local throws, resyncs = 0, 0
+    local lastNote = os.clock()
+    if info.wanted then log("tame: started, bar " .. tostring(part:GetAttribute("TamingHealth"))) end
     while alive() and os.clock() - t0 < (timeout or 60) do
         task.wait(0.1)
         local slot = F.newSlotSince(before, info.species)
@@ -1470,6 +1510,10 @@ function F.tame(info, lasso, lassoFn, timeout)
             return "the horse disappeared"
         end
         local cur = progress()
+        if info.wanted and os.clock() - lastNote > 8 then
+            lastNote = os.clock()
+            log(string.format("tame: bar %s, %s x%d left", tostring(part:GetAttribute("TamingHealth")), tostring(lasso), F.itemCount(lasso)))
+        end
         if cur and cur > lastHp then
             lastGain, throws = os.clock(), 0
         end
@@ -3119,7 +3163,9 @@ function F.boardRows()
         for _, row in ipairs(sh and sh:GetChildren() or {}) do
             if row.Name == "Mutation" and row:IsA("GuiObject") and row.Visible then
                 local st = row:FindFirstChild("SpeciesType", true)
-                table.insert(rows, { row = row, species = (st and st:IsA("TextLabel") and st.Text ~= "") and st.Text or "?" })
+                local ic = row:FindFirstChild("MutationIcon", true)
+                table.insert(rows, { row = row, species = (st and st:IsA("TextLabel") and st.Text ~= "") and st.Text or "?",
+                    mutation = (ic and ic:IsA("ImageLabel")) and F.iconMutation(ic.Image) or nil })
             end
         end
     end
@@ -3149,7 +3195,7 @@ function F.boardTarget(peek)
             st = { first = now, tries = 0, next = 0 }
             Session.Board[b.row] = st
         end
-        if not inSight[b.species] and st.tries < 3 and now - st.first < 900 and (peek or now >= st.next) then
+        if not inSight[b.species] and not F.boardUnwanted(b) and st.tries < 3 and now - st.first < 900 and (peek or now >= st.next) then
             return { search = true, id = b.row, species = b.species, wanted = "board: " .. b.species, board = st }
         end
     end
@@ -3243,6 +3289,8 @@ function F.alertSpawn(info)
     Session.Alerted = Session.Alerted or {}
     if Session.Alerted[info.id] then return end
     Session.Alerted[info.id] = true
+    Session.Sighted = Session.Sighted or {}
+    Session.Sighted[info.id] = { info = info, at = os.clock() }
     local part = info.part
     local si = part and part:FindFirstChild("SlotInfo")
     local p = part and part.Position or Vector3.zero
@@ -3266,14 +3314,99 @@ function F.alertSpawn(info)
         }, true)
 end
 
+-- For a miss post: the account's status, lassos and stables, then the last log lines (newest last)
+function F.missLog()
+    local head = {}
+    table.insert(head, "**Status:** " .. tostring(Status.Task or "?"))
+    pcall(function()
+        table.insert(head, string.format("**Lassos:** Rainbow %d, Event %d, Master %d, Western %d | **Bells:** %s",
+            F.itemCount("RainbowLasso"), F.eventLassoCount(), F.itemCount("MasterLasso"), F.itemCount("WesternLasso"),
+            tostring(F.bells())))
+    end)
+    pcall(function()
+        local n, lim = F.stableCount()
+        table.insert(head, string.format("**Stables:** %s/%s", tostring(n), tostring(lim)))
+    end)
+    local text = table.concat(head, "\n") .. "\n"
+    local room = 3600 - #text
+    local lines, used = {}, 0
+    local buf = Session.LogBuf or {}
+    for i = #buf, 1, -1 do
+        local l = buf[i]:gsub("`", "'")
+        if #l > 300 then l = l:sub(1, 297) .. "..." end
+        if used + #l + 1 > room then break end
+        table.insert(lines, 1, l)
+        used = used + #l + 1
+    end
+    if #lines == 0 then return text end
+    return text .. "```\n" .. table.concat(lines, "\n") .. "\n```"
+end
+
+-- The board shows each spawn's mutation as an icon (the mutation's own Image). Known icons, refreshed
+-- from the game's mutation data the first time; an unknown icon gives nil (treated as wanted)
+F.MUT_ICONS = {
+    ["138146566346591"] = "Solar", ["121300568852555"] = "Heavenly", ["128386767967652"] = "Astral",
+    ["121709437769555"] = "Lunar", ["139356078090931"] = "Void", ["70931557843603"] = "Aurora",
+    ["134513027204893"] = "BloodMoon", ["81727451558342"] = "Prismatic", ["87419993990587"] = "Frost",
+    ["75019789765302"] = "NorthStar", ["17275055613"] = "GlowNose",
+}
+function F.iconMutation(image)
+    local id = tostring(image or ""):match("%d+")
+    if not id then return nil end
+    if not Session.IconsLoaded then
+        Session.IconsLoaded = true
+        pcall(function()
+            local MU = mod("MutationUtils")
+            if not MU then return end
+            for _, name in ipairs({ "Solar", "Heavenly", "Astral", "Lunar", "Void", "Aurora", "BloodMoon", "Prismatic",
+                "Frost", "NorthStar", "GlowNose" }) do
+                local ok, d = pcall(MU.GetMutation, name)
+                local img = ok and type(d) == "table" and tostring(d.Image or ""):match("%d+")
+                if img then F.MUT_ICONS[img] = name end
+            end
+        end)
+    end
+    return F.MUT_ICONS[id]
+end
+function F.boardUnwanted(b)
+    return b.mutation ~= nil and not WANTED[tostring(b.mutation):lower()]
+end
+
 function F.alertMissed(info, why)
     local W = Config.Webhook
     if type(W) ~= "table" or W.SpawnAlerts == false then return end
     Session.MissAlerted = Session.MissAlerted or {}
     if Session.MissAlerted[info.id] then return end
     Session.MissAlerted[info.id] = true
+    log("missed " .. tostring(info.wanted) .. " " .. tostring(info.species or "") .. ": " .. tostring(why))
     webhook(string.format("Missed a %s %s", tostring(info.wanted), tostring(info.species or "")), why, 0xF43F5E,
-        { { name = "Server", value = F.inPrivate() and "Private" or "Public", inline = true } }, true)
+        { { name = "Server", value = F.inPrivate() and "Private" or "Public", inline = true } }, true, F.missLog())
+end
+
+-- A wanted horse that was in sight and then vanished without being caught (someone else got it, it
+-- despawned, or this account never got to it): post that, with the log
+function F.watchSighted()
+    Session.Sighted = Session.Sighted or {}
+    local now = os.clock()
+    for id, s in pairs(Session.Sighted) do
+        local part = s.info.part
+        if part and part.Parent then
+            s.goneAt = nil
+            local r = F.root()
+            if r then s.dist = (r.Position - part.Position).Magnitude end
+        else
+            s.goneAt = s.goneAt or now
+            if now - s.goneAt > 15 then
+                Session.Sighted[id] = nil
+                local c = Session.LastCatch
+                local caught = c and c.species == s.info.species and c.at >= s.at
+                if not caught then
+                    F.alertMissed(s.info, string.format("It was in sight (%s studs away, %d s ago) and disappeared before this account caught it: another player caught it, it despawned, or the catch never started.",
+                        s.dist and string.format("%.0f", s.dist) or "?", math.floor(now - s.at)))
+                end
+            end
+        end
+    end
 end
 
 -- Board posts, like the Mut Tracker: one when a "Mutation" row shows up on the server's board, one when it
@@ -3308,6 +3441,7 @@ end
 function F.boardWatch()
     local W = Config.Webhook
     if type(W) ~= "table" or W.SpawnAlerts == false then return end
+    pcall(F.watchSighted)
     Session.BoardSeen = Session.BoardSeen or {}
     State.BoardPosted = type(State.BoardPosted) == "table" and State.BoardPosted or {}
     local now = os.clock()
@@ -3318,7 +3452,7 @@ function F.boardWatch()
     for _, b in ipairs(rows) do
         local age = b.row:FindFirstChild("Age", true)
         age = (age and age:IsA("TextLabel") and age.Text ~= "") and age.Text or nil
-        b.label = b.species .. (age and (" (Age " .. age .. ")") or "")
+        b.label = (b.mutation and (b.mutation .. " ") or "") .. b.species .. (age and (" (Age " .. age .. ")") or "")
         count[b.species] = (count[b.species] or 0) + 1
         b.key = b.species .. "#" .. count[b.species]
         table.insert(list, b.label)
@@ -3338,7 +3472,7 @@ function F.boardWatch()
                     if os.time() - (tonumber(t) or 0) > 3600 then State.BoardPosted[k] = nil end
                 end
                 saveState()
-                if inSight[b.species] == "other" then
+                if inSight[b.species] == "other" or F.boardUnwanted(b) then
                     st.other = true
                     log("board: " .. b.label .. " has a mutation that isn't hunted: no post")
                 end
@@ -3358,7 +3492,7 @@ function F.boardWatch()
                 end
             end
         end
-        if inSight[b.species] == "other" then st.other = true end
+        if inSight[b.species] == "other" or F.boardUnwanted(b) then st.other = true end
         if inSight[b.species] then st.sighted = true end
     end
     for key, st in pairs(Session.BoardSeen) do
@@ -3376,7 +3510,7 @@ function F.boardWatch()
                         { name = "Was in sight", value = st.sighted and "Yes" or "No", inline = true },
                         { name = "On the board for", value = string.format("%d min", math.floor((now - st.at) / 60 + 0.5)), inline = true },
                         { name = "Server", value = F.inPrivate() and "Private" or "Public", inline = true },
-                    }, true)
+                    }, true, F.missLog())
             end
         end
     end
@@ -3407,7 +3541,7 @@ function F.warnStableFull(why)
     State.StableWarnAt = os.time()
     saveState()
     webhook("Stables are full", why .. " Sell or release a horse so the next mutation can be caught.", 0xF43F5E,
-        { { name = "Horses", value = string.format("%s/%s", tostring(n), tostring(lim)), inline = true } })
+        { { name = "Horses", value = string.format("%s/%s", tostring(n), tostring(lim)), inline = true } }, nil, F.missLog())
 end
 
 -- noBoard: only horses in sight or announced (the map search uses this)
@@ -3529,6 +3663,8 @@ function F.huntOnce()
     end
     local lasso = F.huntLassoOrBuy(target.species, target)
     if not lasso then
+        log(string.format("no lasso for %s %s (event species: %s)", tostring(target.wanted), tostring(target.species),
+            tostring(F.isEventSpecies(target.species) or target.eventHorse == true)))
         setTask(string.format("%s %s spawned but no lasso can tame it", target.wanted, target.species))
         Session.HuntBlacklist[target.id] = os.clock() + 120
         if not Session.NoLassoWarned then
@@ -3537,7 +3673,7 @@ function F.huntOnce()
             webhook("Missed a mutation (no lasso)", string.format("A %s %s spawned but this account has no lasso that can tame it.%s",
                 target.wanted, target.species,
                 ev and " Event horses need an event lasso (Snow Lasso) or a Master Lasso, and a Snow Lasso couldn't be bought (not enough Bells)." or ""),
-                0xF43F5E)
+                0xF43F5E, nil, nil, F.missLog())
         end
         return true
     end
@@ -3568,7 +3704,7 @@ function F.huntOnce()
             webhook(string.format("Catch attempt failed: %s %s", tostring(target.wanted), tostring(target.species)),
                 "Trying again. Reason: " .. tostring(res), 0xF59E0B,
                 { { name = "Lasso", value = tostring(lasso), inline = true },
-                  { name = "Server", value = F.inPrivate() and "Private" or "Public", inline = true } }, true)
+                  { name = "Server", value = F.inPrivate() and "Private" or "Public", inline = true } }, true, F.missLog())
         end
         if wait == 600 then
             F.alertMissed(target, gone and "It was gone before the tame finished: someone else caught it, or it ran off."
@@ -3584,6 +3720,11 @@ function F.huntStep()
     Session.Hunting = false
     if not ok then
         log("hunt error:", r)
+        local W = Config.Webhook
+        if type(W) == "table" and W.SpawnAlerts ~= false and os.clock() - (Session.HuntErrPostAt or -1e9) > 600 then
+            Session.HuntErrPostAt = os.clock()
+            webhook("Hunting hit an error", "```" .. tostring(r):gsub("`", "'"):sub(1, 900) .. "```", 0xF43F5E, nil, true, F.missLog())
+        end
         return false
     end
     return r
