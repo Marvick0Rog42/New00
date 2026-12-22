@@ -1,4 +1,3 @@
--- 023
 local PRIVATE_HELPER = [==[
 if game.GameId ~= 0 and game.GameId ~= 5422546686 then return end
 local g = (getgenv and getgenv()) or _G
@@ -120,7 +119,7 @@ local DEFAULTS = {
     StarterPath = "Strength",
     AutoUnlockMarket = true,
     AutoClaimMissions = true,
-    AutoFarmCoins = { Enabled = true, Target = 5000, FarmLasso = "WesternLasso", KeepCoins = 0 },
+    AutoFarmCoins = { Enabled = true, Target = 5000, FarmLasso = "WesternLasso", KeepCoins = 0, SellWhenFull = true, KeepFree = 5 },
     Lassos = { Rainbow = 10, Event = 3, BuyRainbow = true, BuySnowLasso = true, MasterOnNormal = false },
     Event = { Enabled = true, StayInRealm = true, Story = true, Minigames = true, OpenPresents = true, ClaimTrack = true },
     Hunt = {
@@ -130,7 +129,7 @@ local DEFAULTS = {
         Mode = "Stay",
         HopEveryMinutes = 6,
         TameWhileRiding = true,
-        EventHorses = true,
+        EventHorses = false,
         SearchMap = true,
     },
     Accounts = {},
@@ -1440,6 +1439,21 @@ function F.tame(info, lasso, lassoFn, timeout)
     -- So: start, check that the horse says we are taming it, else move closer and start again
     local me = LocalPlayer.UserId
     local function tamer() return part:GetAttribute("TamingId") end
+    -- Before giving up, look in the stable: a Western Lasso tames a common horse on the start itself, and
+    -- with the last lasso the tool is gone right after, so "couldn't equip" used to strand that horse unsold
+    local function gave(why)
+        local t1 = os.clock()
+        repeat
+            local s = F.newSlotSince(before, info.species)
+            if s then
+                if info.wanted then log("tame: " .. why .. ", but the horse is in the stable") end
+                return s
+            end
+            if part.Parent then break end
+            task.wait(0.25)
+        until os.clock() - t1 > 4
+        return nil
+    end
     local started = false
     for try = 1, 8 do
         if not part.Parent or not alive() then break end
@@ -1459,9 +1473,16 @@ function F.tame(info, lasso, lassoFn, timeout)
         if who and who ~= me and (part:GetAttribute("TamingTimerEnd") or 0) > workspace:GetServerTimeNow() then
             return "another player (" .. tostring(who) .. ") is taming it"
         end
+        local got = F.newSlotSince(before, info.species)
+        if got then return "ok", got, lasso end
+        if not part.Parent then break end
         F.moveNear(part.Position, 8)
         task.wait(0.5)
-        if not F.equip(lasso) then return "couldn't equip " .. lasso end
+        if not F.equip(lasso) then
+            got = gave("couldn't equip " .. lasso)
+            if got then return "ok", got, lasso end
+            return "couldn't equip " .. lasso
+        end
     end
     if not started and part.Parent then
         local slot = F.newSlotSince(before, info.species)
@@ -1541,7 +1562,11 @@ function F.tame(info, lasso, lassoFn, timeout)
             if r and (r.Position - part.Position).Magnitude > 60 then F.moveNear(part.Position) end
             if F.itemCount(lasso) <= 0 then
                 local nextLasso = lassoFn and lassoFn(info)
-                if not nextLasso then return "ran out of lassos" end
+                if not nextLasso then
+                    local got = gave("ran out of lassos")
+                    if got then return "ok", got, lasso end
+                    return "ran out of lassos"
+                end
                 lasso = nextLasso
             end
             local char = LocalPlayer.Character
@@ -1552,6 +1577,8 @@ function F.tame(info, lasso, lassoFn, timeout)
             throws = throws + 1
         end
     end
+    local got = F.newSlotSince(before, info.species)
+    if got then return "ok", got, lasso end
     local h = part.Parent and part:GetAttribute("TamingHealth")
     return "timed out" .. (typeof(h) == "Vector3" and string.format(" at %d/%d", h.X, h.Y) or "")
 end
@@ -2347,14 +2374,9 @@ function F.farmStep()
     if not F.needFarm() then return false end
     pcall(F.petStep)
     F.sellFarmed() -- anything tamed before a rejoin
-    local okRoom, room = pcall(function() return PW:CanGiveItem("Animals") end)
-    if okRoom and room ~= true then
-        F.sellFarmed()
-        okRoom, room = pcall(function() return PW:CanGiveItem("Animals") end)
-        if okRoom and room ~= true then
-            setTask("Stables are full - free a slot to keep farming")
-            return false
-        end
+    if not F.stableRoom() then
+        setTask("Stables are full - free a slot to keep farming")
+        return false
     end
     local info = F.pickFarmTarget()
     if not info then
@@ -2404,11 +2426,20 @@ function F.farmStep()
     end
     setTask(string.format("Farming coins: taming a %s with %s", info.species, lasso))
     Session.FarmTaming = true
+    local snap = F.snapshot()
     local okT, res, slot = pcall(F.tame, info, lasso, function(i) return F.farmLasso(i.species) end, 45)
     Session.FarmTaming = false
     if not okT then
         log("farm tame error:", res)
         res = "error"
+    end
+    if res ~= "ok" then
+        -- whatever went wrong, a horse that reached the stable is still sold
+        local s2 = F.newSlotSince(snap, info.species)
+        if s2 then
+            log("farm tame: " .. tostring(res) .. ", but the " .. info.species .. " is in the stable")
+            res, slot = "ok", s2
+        end
     end
     if res == "ok" and slot then
         local r = F.root()
@@ -3348,7 +3379,7 @@ F.MUT_ICONS = {
     ["138146566346591"] = "Solar", ["121300568852555"] = "Heavenly", ["128386767967652"] = "Astral",
     ["121709437769555"] = "Lunar", ["139356078090931"] = "Void", ["70931557843603"] = "Aurora",
     ["134513027204893"] = "BloodMoon", ["81727451558342"] = "Prismatic", ["87419993990587"] = "Frost",
-    ["75019789765302"] = "NorthStar", ["17275055613"] = "GlowNose",
+    ["75019789765302"] = "NorthStar", ["17275055613"] = "GlowNose", ["133452511261329"] = "Pulsar",
 }
 function F.iconMutation(image)
     local id = tostring(image or ""):match("%d+")
@@ -3359,16 +3390,25 @@ function F.iconMutation(image)
             local MU = mod("MutationUtils")
             if not MU then return end
             for _, name in ipairs({ "Solar", "Heavenly", "Astral", "Lunar", "Void", "Aurora", "BloodMoon", "Prismatic",
-                "Frost", "NorthStar", "GlowNose" }) do
+                "Frost", "NorthStar", "GlowNose", "Pulsar" }) do
                 local ok, d = pcall(MU.GetMutation, name)
                 local img = ok and type(d) == "table" and tostring(d.Image or ""):match("%d+")
                 if img then F.MUT_ICONS[img] = name end
+            end
+        end)
+        -- the event's special horse (Festive Spirit) is listed with the event currency's icon (Bells)
+        pcall(function()
+            local img = tostring(M.Constants.CurrentEvent.EventCurrencyImage or ""):match("%d+")
+            if img then
+                Session.EventIconName = F.eventHorseName()
+                F.MUT_ICONS[img] = Session.EventIconName
             end
         end)
     end
     return F.MUT_ICONS[id]
 end
 function F.boardUnwanted(b)
+    if b.mutation ~= nil and b.mutation == Session.EventIconName then return HuntCfg.EventHorses == false end
     return b.mutation ~= nil and not WANTED[tostring(b.mutation):lower()]
 end
 
@@ -3523,7 +3563,80 @@ function F.stableRoom()
     if not ok or room == true then return true end
     pcall(F.sellFarmed)
     ok, room = pcall(function() return PW:CanGiveItem("Animals") end)
+    if not ok or room == true then return true end
+    pcall(F.sellSpare)
+    ok, room = pcall(function() return PW:CanGiveItem("Animals") end)
     return not ok or room == true
+end
+
+-- Spare horses: tamed from the wild, no spawn mutation (traits are fine), not favorited/protected/a breeder, not the one
+-- that is out or ridden, not an event species, starter, bought, bred or gift horse. Common species first
+local SPARE_RANK = { Common = 1, Uncommon = 2, Rare = 3, Epic = 4, Legendary = 5 }
+-- spawn mutations (sky ones and the common Christmas ones); small traits like SpringyTendons don't count
+local RARE_MUT = {}
+for _, n in ipairs({ "Solar", "Heavenly", "Astral", "Lunar", "Void", "Aurora", "BloodMoon", "Prismatic", "Pulsar",
+    "Frost", "NorthStar", "GlowNose", "Wings" }) do RARE_MUT[n:lower()] = true end
+function F.spareHorses()
+    local folder = F.animals()
+    local list = {}
+    if not folder then return list end
+    local out = F.horseModel()
+    local ride = F.ridingModel()
+    for _, s in ipairs(folder:GetChildren()) do
+        local okS, rank = pcall(function()
+            if F.sval(s, "Origin") ~= "Wild" or F.sval(s, "Starter") == true or F.sval(s, "Equipped") == true
+                or F.sval(s, "InStorage") == true then return nil end
+            if (out and out.Name == s.Name) or (ride and ride.Name == s.Name) then return nil end
+            if not F.sellable(s) then return nil end
+            for _, m in ipairs(F.mutationsOf(s)) do
+                if RARE_MUT[tostring(m):lower()] then return nil end
+            end
+            local d = M.AnimalDataService.GetByName(F.sval(s, "Species") or "")
+            return d and d.Rarity and SPARE_RANK[d.Rarity.Name] or nil
+        end)
+        if okS and rank then table.insert(list, { slot = s, rank = rank }) end
+    end
+    table.sort(list, function(a, b)
+        if a.rank ~= b.rank then return a.rank < b.rank end
+        return (tonumber(F.sval(a.slot, "Age")) or 0) < (tonumber(F.sval(b.slot, "Age")) or 0)
+    end)
+    return list
+end
+
+function F.sellSpare()
+    if FarmCfg.SellWhenFull == false or Config.DryRun then return 0 end
+    if os.clock() < (Session.SpareSellAt or 0) then return 0 end
+    Session.SpareSellAt = os.clock() + 20
+    local n, lim = F.stableCount()
+    lim = tonumber(lim)
+    local want = math.max(1, (lim and (n - lim) or 0) + math.max(1, tonumber(FarmCfg.KeepFree) or 5))
+    local spare = F.spareHorses()
+    if #spare == 0 then
+        log(string.format("stables full (%d horses): no spare horse to sell (all mutated, favorited, event or bought)", n))
+        return 0
+    end
+    local names, kinds = {}, {}
+    for i = 1, math.min(want, #spare) do
+        local s = spare[i].slot
+        table.insert(names, s.Name)
+        local sp = tostring(F.sval(s, "Species"))
+        kinds[sp] = (kinds[sp] or 0) + 1
+    end
+    local parts = {}
+    for sp, c in pairs(kinds) do table.insert(parts, sp .. " x" .. c) end
+    table.sort(parts)
+    setTask(string.format("Stables full: selling %d spare horse(s)", #names))
+    local before = F.coins()
+    pcall(F.invoke, "SellSlotsRemote", names)
+    task.wait(1.5)
+    local folder = F.animals()
+    local gone = 0
+    for _, nm in ipairs(names) do
+        if not (folder and folder:FindFirstChild(nm)) then gone = gone + 1 end
+    end
+    log(string.format("stables full (%s/%s): sold %d spare horse(s) (%s) for %d coins", tostring(n), tostring(lim or "?"),
+        gone, table.concat(parts, ", "), F.coins() - before))
+    return gone
 end
 
 function F.stableCount()
