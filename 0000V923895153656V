@@ -1,3 +1,4 @@
+-- gg
 local PRIVATE_HELPER = [==[
 if game.GameId ~= 0 and game.GameId ~= 5422546686 then return end
 local g = (getgenv and getgenv()) or _G
@@ -136,6 +137,7 @@ local DEFAULTS = {
     PrivateServer = true,
     PrivateAfterTutorial = true,
     PrivateAfterEventCatch = true,
+    AutoTrade = { Enabled = true, Receiver = "" },
     Webhook = { Enabled = true, URL = "", Mention = "", SpawnAlerts = true },
     Tracker = { Enabled = true, URL = "https://hl-stats.horselife-tracker.workers.dev", Key = "uRFUoC8wMLFFkJ--KmnPSs9hLh4yOrab", Label = "" },
     ScriptURL = "",
@@ -580,7 +582,7 @@ local function webhook(title, description, color, fields, noMention, logText)
         table.insert(body.embeds, { title = "What it was doing", description = logText, color = 0x64748B })
     end
     if not noMention and type(W.Mention) == "string" and W.Mention ~= "" then body.content = W.Mention end
-    webSend({
+    return webSend({
         Url = W.URL,
         Method = "POST",
         Headers = { ["Content-Type"] = "application/json" },
@@ -651,6 +653,7 @@ do
         if tostring(msg):find("requirements to join the Market Realm", 1, true) then
             -- the server refused the Market Realm: don't try again for 3 hours (see F.marketReady)
             State.MarketBlockedUntil = os.time() + 3 * 3600
+            State.MarketKicks = (tonumber(State.MarketKicks) or 0) + 1
             pcall(saveState)
         end
         if not Config.AutoRejoin or rejoining then return end
@@ -2152,7 +2155,8 @@ function F.breedStep()
                 task.wait(1)
                 return
             end
-        elseif F.isAdult(s) and not State.FarmTamed[s.Name] then -- never breed a horse that is about to be sold
+        elseif F.isAdult(s) and not State.FarmTamed[s.Name] and not State.Protected[s.Name] then
+            -- never breed a horse that is about to be sold, or a catch (a pregnant horse can't be traded)
             local g = F.gender(s)
             if g == "Female" or g == "Both" then table.insert(mares, s) end
             if g == "Male" or g == "Both" then table.insert(stallions, s) end
@@ -2212,12 +2216,16 @@ function F.journeyOpen(species, kind)
     return m ~= nil and m.type == kind
 end
 
--- The journey that opens the Market Realm (Pony for GuideV4 accounts)
+-- The journey that opens the Market Realm: Pony for GuideV4 accounts, Bisorse for accounts on the older
+-- journeys (those get kicked from the Market until the Bisorse is licensed, even with the Pony done)
 function F.marketSpecies()
     local PTS = M.PlaceTypeService
     if not PTS then return "Pony" end
     local okG, g = pcall(PTS.GetGuideUnlockSpecies, PD, "Market")
-    return (okG and type(g) == "string") and g or "Pony"
+    if okG and type(g) == "string" then return g end
+    local okV, v = pcall(function() return M.MissionsService.GetJourneyVariantKey(PD, "Horse") end)
+    if okG and okV and v ~= "GuideV4" then return "Bisorse" end
+    return "Pony"
 end
 
 -- Can this account join the Market Realm? The game's realm menu lets you go as soon as the Pony journey
@@ -2228,10 +2236,10 @@ function F.marketReady()
     if b and F.sval(b, "Completed") == true then return true end
     local sp = F.marketSpecies()
     local p = F.speciesData(sp)
-    if not p then return false end
+    if not p or sp == "Bisorse" then return false end
+    if os.time() < (tonumber(State.MarketBlockedUntil) or 0) then return false end
     if F.sval(p, "Completed") == true or F.sval(p, "Claimed") == true then return true end
     if F.sval(p, "Started") ~= true then return false end
-    if os.time() < (tonumber(State.MarketBlockedUntil) or 0) then return false end
     local others = true
     for _, m in ipairs(F.journeyMissions(sp)) do
         if m.type == "UnlockRealm" then
@@ -2240,8 +2248,9 @@ function F.marketReady()
             others = false
         end
     end
-    -- everything else done but the Unlock press didn't register: try the realm anyway (a kick blocks 3 h)
-    return others and (tonumber(State.UnlockPresses) or 0) >= 3
+    -- everything else done but the Unlock press doesn't register: try the realm anyway, once. After a kick
+    -- only a finished "Unlock the Market Realm" step counts
+    return others and (tonumber(State.UnlockPresses) or 0) >= 6 and (tonumber(State.MarketKicks) or 0) == 0
 end
 
 -- One line for the status panel: where the Market unlock stands
@@ -2331,20 +2340,38 @@ function F.forageStep()
     end
     if os.clock() < (Session.NextForage or 0) then return false end
     Session.NextForage = os.clock() + 120
-    local inter = workspace:FindFirstChild("Interactions")
-    local res = inter and inter:FindFirstChild("Resource")
-    local r = F.root()
-    if not (res and r) then return false end
-    local best, bestScore
-    for _, p in ipairs(res:GetChildren()) do
-        local v = tonumber(p:GetAttribute("Value")) or 0
-        if v > 0 and p:FindFirstChild("RemoteEvent") then
-            -- small ones break fast: weigh what's left to break against the walk
-            local score = (p:GetPivot().Position - r.Position).Magnitude + v * 10
-            if not bestScore or score < bestScore then best, bestScore = p, score end
+    local function nearest()
+        local inter = workspace:FindFirstChild("Interactions")
+        local res = inter and inter:FindFirstChild("Resource")
+        local r = F.root()
+        if not (res and r) then return nil end
+        local best, bestScore
+        for _, p in ipairs(res:GetChildren()) do
+            local v = tonumber(p:GetAttribute("Value")) or 0
+            if v > 0 and p:FindFirstChild("RemoteEvent") then
+                -- small ones break fast: weigh what's left to break against the walk
+                local score = (p:GetPivot().Position - r.Position).Magnitude + v * 10
+                if not bestScore or score < bestScore then best, bestScore = p, score end
+            end
+        end
+        return best
+    end
+    local best = nearest()
+    if not best then
+        -- nothing loaded near here: load other parts of the map
+        local ms = workspace:FindFirstChild("MobSpawns")
+        local spots = ms and ms:GetChildren() or {}
+        for _ = 1, math.min(12, #spots) do
+            local d = spots[math.random(#spots)]
+            if d:IsA("BasePart") then pcall(function() LocalPlayer:RequestStreamAroundAsync(d.Position, 2) end) end
+            best = nearest()
+            if best or not alive() then break end
         end
     end
-    if not best then return false end
+    if not best then
+        log("journey: nothing to forage found, trying again in 2 min")
+        return false
+    end
     if F.ridingModel() and not Config.DryRun then
         F.dismount()
         task.wait(1)
@@ -2378,6 +2405,14 @@ function F.marketStep()
     Session.NextMarket = os.clock() + 90
     if not F.horseLicensed() then
         -- Horse journey: breed and claim a foal, tame a horse (farming does it), forage once
+        local h = F.speciesData("Horse")
+        if h and F.sval(h, "Started") == false then
+            local okH, canH = pcall(M.MissionsService.CanStartSpeciesUnlock, PW, "Horse")
+            if okH and canH == true then
+                pcall(F.invoke, "StartSpeciesUnlockRemote", "Horse")
+                task.wait(1)
+            end
+        end
         if F.forageStep() then return end
         pcall(F.breedStep)
         return
@@ -2399,13 +2434,13 @@ function F.marketStep()
     -- "Tame a Pony" is done by farming (see needFarm)
     -- "Buy a rare lasso" only counts while it's the current step (a Woven Lasso bought earlier doesn't)
     local cur = F.journeyCurrent(sp)
-    if cur and cur.type == "BuyItem" and type(cur.target) == "string" and (tonumber(State.JourneyBuys) or 0) < 3
-        and os.time() > (tonumber(State.JourneyBuyAt) or 0) then
-        State.JourneyBuyAt = os.time() + 900
-        State.JourneyBuys = (tonumber(State.JourneyBuys) or 0) + 1
-        saveState()
+    if cur and cur.type == "BuyItem" and type(cur.target) == "string" and os.time() > (tonumber(State.JourneyBuyAt) or 0) then
         setTask("Market journey: buying a " .. cur.target)
         local ok, why = F.buyItem(cur.target, 1)
+        -- only a purchase that went through counts: running out of coins must not end the journey here
+        if ok then State.JourneyBuys = (tonumber(State.JourneyBuys) or 0) + 1 end
+        State.JourneyBuyAt = os.time() + (not ok and 120 or (State.JourneyBuys >= 3 and 6 * 3600 or 900))
+        saveState()
         log("journey: buy", cur.target, ok and "ok" or ("failed: " .. tostring(why)))
         task.wait(2)
         return
@@ -2414,11 +2449,22 @@ function F.marketStep()
     if F.forageStep() then return end
     -- "Unlock the Market Realm": the Unlock button on the realm card
     if F.journeyOpen(sp, "UnlockRealm") then
+        local presses = tonumber(State.UnlockPresses) or 0
+        if presses >= 3 and presses < 6 and F.inPrivate() then
+            -- the button did nothing here: press it from a public server
+            State.PublicUntil = os.time() + 300
+            saveState()
+            F.leavePrivate("unlocking the Market Realm from a public server")
+            return
+        end
         setTask("Unlocking the Market Realm")
-        pcall(F.invoke, "TrainerLessonRemote", "UnlockRealm", "Market")
-        State.UnlockPresses = (tonumber(State.UnlockPresses) or 0) + 1
+        local okP, r = pcall(F.invoke, "TrainerLessonRemote", "UnlockRealm", "Market")
+        State.UnlockPresses = presses + 1
         saveState()
         task.wait(2)
+        if F.journeyOpen(sp, "UnlockRealm") then
+            log("Market unlock: the button didn't register (press " .. State.UnlockPresses .. ", answer " .. tostring(okP and r) .. ")")
+        end
     end
     if F.marketReady() and os.time() > (tonumber(State.MarketTryAt) or 0) then
         State.MarketTryAt = os.time() + 1800
@@ -2478,7 +2524,15 @@ function F.pickFarmTarget()
     local folder = F.mobFolder()
     local r = F.root()
     if not (folder and r) then return nil end
-    local wantPony = F.horseLicensed() and not F.marketVisited() and Config.AutoUnlockMarket
+    local wantSpecies = nil -- what the Market unlock needs next
+    if Config.AutoUnlockMarket and not F.marketVisited() then
+        if F.needBreeder() then
+            wantSpecies = "Horse"
+        elseif F.horseLicensed() then
+            local cur = F.journeyCurrent(F.marketSpecies())
+            wantSpecies = cur and cur.type == "Tame" and type(cur.target) == "string" and cur.target or F.marketSpecies()
+        end
+    end
     local best, bestScore
     local now = os.clock()
     Session.Blacklist = Session.Blacklist or {}
@@ -2486,11 +2540,29 @@ function F.pickFarmTarget()
         local ok, info = pcall(F.wildInfo, part)
         if ok and info and F.isFarmTarget(info) and not ((Session.Blacklist[info.id] or 0) > now) then
             local score = -(part.Position - r.Position).Magnitude / 100
-            if wantPony and info.species == "Pony" then score = score + 50 end
+            if wantSpecies and info.species == wantSpecies then score = score + 50 end
             if not bestScore or score > bestScore then best, bestScore = info, score end
         end
     end
     return best
+end
+
+-- The Horse journey is waiting on "Breed a horse" and the stable has no pair for it: keep farming Horses
+-- until keepAsBreeder has the missing one (also when the coin and Rainbow Lasso targets are already met)
+function F.needBreeder()
+    if F.horseLicensed() or not F.journeyOpen("Horse", "Breed") then return false end
+    local folder = F.animals()
+    local male, female = false, false
+    for _, s in ipairs(folder and folder:GetChildren() or {}) do
+        local okC, pregnant = pcall(M.AnimalDataService.HasChild, s)
+        if okC and pregnant then return false end -- a foal is on its way
+        if not State.FarmTamed[s.Name] and not State.Protected[s.Name] and F.sval(s, "Species") == "Horse" and F.isAdult(s) then
+            local g = F.gender(s)
+            if g == "Both" then return false end
+            if g == "Male" then male = true elseif g == "Female" then female = true end
+        end
+    end
+    return not (male and female)
 end
 
 -- The Horse journey needs one Horse foal: keep a tamed adult Horse whose gender the stable lacks
@@ -2564,7 +2636,7 @@ function F.needFarm()
     if rainbowShort or F.coins() < (tonumber(FarmCfg.Target) or 0) then return true end
     -- the Market unlock's "Tame a horse" / "Tame a Pony" journey steps are done by farming
     if Config.AutoUnlockMarket and not F.marketVisited() then
-        if F.journeyOpen("Horse", "Tame") then return true end
+        if F.journeyOpen("Horse", "Tame") or F.needBreeder() then return true end
         if F.horseLicensed() and F.journeyOpen(F.marketSpecies(), "Tame") then return true end
     end
     return false
@@ -4110,6 +4182,17 @@ end
 local ACCOUNT_DIR = "HorseLifeAccounts"
 local AccountSeen = {} -- [lower name] = { ours = bool, at = os.clock() }
 
+function F.receiverName()
+    local T = Config.AutoTrade
+    if type(T) ~= "table" or T.Enabled == false or type(T.Receiver) ~= "string" then return nil end
+    local n = T.Receiver:gsub("[%s@]", ""):lower()
+    return n ~= "" and n or nil
+end
+
+function F.isReceiver()
+    return F.receiverName() == LocalPlayer.Name:lower()
+end
+
 function F.registerSelf()
     if not hasFiles then return end
     pcall(function()
@@ -4117,7 +4200,8 @@ function F.registerSelf()
             makefolder(ACCOUNT_DIR)
         end
         writefile(ACCOUNT_DIR .. "/" .. LocalPlayer.Name:lower() .. ".json",
-            HttpService:JSONEncode({ uid = LocalPlayer.UserId, name = LocalPlayer.Name, at = os.time() }))
+            HttpService:JSONEncode({ uid = LocalPlayer.UserId, name = LocalPlayer.Name, at = os.time(),
+                job = (F.isReceiver() and F.inMarket()) and game.JobId or nil }))
     end)
 end
 
@@ -4245,6 +4329,8 @@ function F.wantPrivate()
     local byTutorial = Config.PrivateAfterTutorial and F.tutorialDone()
     if not (byCatch or byTutorial) then return false end
     if F.marketVisitDue() then return false end
+    if os.time() < (tonumber(State.PublicUntil) or 0) then return false end
+    if F.isReceiver() and F.marketVisited() then return false end
     if not F.inWinter() and F.wantWinter() then return false end
     return true
 end
@@ -4308,6 +4394,424 @@ function F.ensurePrivate()
     local t0 = os.clock()
     while alive() and os.clock() - t0 < 30 do task.wait(1) end
 end
+
+-- Auto trade: an account with a caught mutation joins the receiver's Market server and trades it over
+
+-- Horses to hand over: wild catches with a wanted mutation (and event horses we caught). Never a bred,
+-- bought, starter or favorited horse
+function F.tradeHorses()
+    local folder = F.animals()
+    local list = {}
+    State.TradeRefused = type(State.TradeRefused) == "table" and State.TradeRefused or {}
+    for _, s in ipairs(folder and folder:GetChildren() or {}) do
+        local ok, name = pcall(function()
+            local species = F.sval(s, "Species")
+            if F.sval(s, "Origin") ~= "Wild" or F.sval(s, "Starter") == true or F.sval(s, "Favorite") == true
+                or F.sval(s, "Tradelocked") == true or s:FindFirstChild("AccountBound") then return nil end
+            local no = State.TradeRefused[s.Name]
+            if type(no) == "table" and no.species == species and os.time() < (tonumber(no.till) or 0) then return nil end
+            if M.AnimalDataService.HasChild(s) then return nil end
+            for _, m in ipairs(F.mutationsOf(s)) do
+                if WANTED[tostring(m):lower()] then return m .. " " .. tostring(species) end
+            end
+            for _, c in ipairs(State.Caught) do
+                if c.slot == s.Name and c.species == species and not c.traded then
+                    return tostring(c.mutation) .. " " .. tostring(species)
+                end
+            end
+            return nil
+        end)
+        if ok and name then table.insert(list, { slot = s, name = name, species = F.sval(s, "Species") }) end
+    end
+    return list
+end
+
+-- Where the receiver is: { uid =, job = } (job = its Market server). The shared account folder first, then the tracker
+function F.receiverSpot()
+    local name = F.receiverName()
+    local spot = nil
+    if hasFiles then
+        pcall(function()
+            local path = ACCOUNT_DIR .. "/" .. name .. ".json"
+            if not isfile(path) then return end
+            local d = HttpService:JSONDecode(readfile(path))
+            spot = { uid = tonumber(d.uid) }
+            if type(d.job) == "string" and os.time() - (tonumber(d.at) or 0) < 240 then spot.job = d.job end
+        end)
+    end
+    if not (spot and spot.job) and F.trackerFind then
+        local ok, f = pcall(F.trackerFind, name)
+        if ok and type(f) == "table" then
+            spot = spot or {}
+            spot.uid = spot.uid or tonumber(f.uid)
+            if type(f.job) == "string" and f.job ~= "" then spot.job = f.job end
+        end
+    end
+    return spot
+end
+
+local function tradePost(key, title, text, color)
+    -- the same problem is posted once per 6 h
+    State.TradePosts = type(State.TradePosts) == "table" and State.TradePosts or {}
+    log(title .. ": " .. text)
+    if os.time() - (tonumber(State.TradePosts[key]) or 0) < 21600 then return end
+    State.TradePosts[key] = os.time()
+    saveState()
+    webhook(title, text, color or 0xF43F5E, nil, true)
+end
+
+-- Main realm: a caught horse is waiting to be handed over
+function F.tradeStep()
+    local name = F.receiverName()
+    if not name or F.isReceiver() then return false end
+    if os.clock() < (Session.NextTrade or 0) or os.time() < (tonumber(State.TradeNextAt) or 0) then return false end
+    Session.NextTrade = os.clock() + 15
+    local list = F.tradeHorses()
+    if #list == 0 then return false end
+    if not F.marketVisited() then
+        if not Session.TradeWaitLog then
+            Session.TradeWaitLog = true
+            log(#list .. " horse(s) to trade, but this account's Market Realm isn't unlocked yet")
+        end
+        return false
+    end
+    if os.time() < (tonumber(State.MarketBlockedUntil) or 0) or F.rareUp() then return false end
+    setTask("Trade: looking for " .. name)
+    local spot = F.receiverSpot()
+    if not (spot and spot.job) then
+        State.TradeNextAt = os.time() + 180
+        saveState()
+        tradePost("offline", "Can't find the trade receiver", string.format(
+            "**%s** has %d horse(s) to trade, but **%s** isn't in the Market with the script running.", LocalPlayer.Name, #list, name))
+        return false
+    end
+    State.TradeTrip = { at = os.time() }
+    State.TradeNextAt = os.time() + 300
+    saveState()
+    Status.Mode = "Travel"
+    setTask(string.format("Joining %s in the Market to trade %d horse(s)", name, #list))
+    log("trade: joining", name, "with", list[1].name, #list > 1 and ("and " .. (#list - 1) .. " more") or "")
+    if Config.DryRun then return false end
+    pcall(function() TeleportService:TeleportToPlaceInstance(MARKET_PLACE, spot.job, LocalPlayer) end)
+    local t0 = os.clock()
+    while alive() and os.clock() - t0 < 40 do task.wait(1) end
+    State.TradeTrip = nil
+    saveState()
+    return true
+end
+
+-- The receiver goes to the Market as soon as it can and stays there
+function F.goReceive()
+    if not F.tutorialDone() then return false end
+    if os.time() < (tonumber(State.MarketBlockedUntil) or 0) or not (F.marketVisited() or F.marketReady()) then return false end
+    if F.inPrivate() then
+        F.leavePrivate("going to the Market to receive trades")
+        return true
+    end
+    if os.clock() < (Session.NextReceive or 0) then return true end
+    Session.NextReceive = os.clock() + 60
+    Status.Mode = "Travel"
+    setTask("Going to the Market to receive trades")
+    if Config.DryRun then return true end
+    pcall(M.WorldTeleportClient.TeleportToRealm, "Market", "Market Realm")
+    local t0 = os.clock()
+    while alive() and os.clock() - t0 < 30 do task.wait(1) end
+    return true
+end
+
+-- The Market's own tutorial starts on the first visit and blocks trading
+function F.skipMarketTutorial()
+    local function running()
+        local md = PD:FindFirstChild("Metadata")
+        local mt = md and md:FindFirstChild("MarketTutorial")
+        return LocalPlayer:GetAttribute("IsInMarketTutorial") == true or (mt ~= nil and F.sval(mt, "IsDone") == false)
+    end
+    if not running() then return end
+    setTask("Skipping the Market tutorial")
+    task.wait(6) -- it starts a few seconds after arriving
+    for _ = 1, 5 do
+        if not running() or not alive() then break end
+        pcall(function()
+            local t = Sonar("MarketTutorialClient").States.Tutorial
+            if t and t.IsRunning then
+                t.IsSkipped = true
+                t.IsRunning = false
+            end
+        end)
+        pcall(F.invoke, "MarketTutorialRemote", "Skip")
+        task.wait(4)
+    end
+    log("market tutorial:", running() and "still running" or "skipped")
+end
+
+-- What the server says about trades: Session.Trade = the open one, Session.TradeReqs = players asking for one
+function F.tradeListen()
+    if Session.TradeListening then return end
+    Session.TradeListening = true
+    Session.TradeReqs = {}
+    local RU = M.RemoteUtils
+    function F.onTradeRequest(d)
+        if type(d) ~= "table" or d.Type ~= "Trade" or typeof(d.Target) ~= "Instance" then return end
+        if d.Action == "Received" then
+            table.insert(Session.TradeReqs, { from = d.Target, at = os.clock() })
+        elseif d.Action == "Declined" then
+            Session.TradeDeclined = os.clock()
+        end
+    end
+    function F.onTradeEvent(action, a)
+        if action == "Start" and type(a) == "table" then
+            local other
+            for _, p in pairs(type(a.Players) == "table" and a.Players or {}) do
+                if p ~= LocalPlayer then other = p end
+            end
+            Session.Trade = { id = a.Id, other = other, mine = 0, theirs = 0, at = os.clock(), changed = os.clock() }
+            return
+        end
+        local t = Session.Trade
+        if not t then return end
+        if (action == "Add" or action == "Remove") and type(a) == "table" then
+            local n = action == "Add" and 1 or -1
+            if a[1] == LocalPlayer then t.mine = t.mine + n else t.theirs = t.theirs + n end
+            t.changed, t.accepted, t.locked = os.clock(), nil, nil -- a change takes both accepts back
+        elseif action == "Locked" then
+            t.locked = tonumber(a)
+        elseif action == "Success" then
+            t.result = "ok"
+        elseif action == "Failed" then
+            t.result = "failed"
+            t.why = type(a) == "table" and type(a[1]) == "table" and tostring(a[1][1]) or "Failed"
+        elseif action == "Declined" or action == "PlayerLeft" then
+            t.result = "failed"
+            t.why = action
+        end
+    end
+    track(RU.GetRemoteEvent("RequestStateRemote").OnClientEvent:Connect(F.onTradeRequest))
+    track(RU.GetRemoteEvent("TradeRemote").OnClientEvent:Connect(F.onTradeEvent))
+end
+
+function F.tradeCall(t, ...)
+    local ok, r = pcall(F.invoke, tostring(t.id) .. "TradeRemote", ...)
+    return ok and r or nil
+end
+
+-- Accept once nothing has changed for `quiet` seconds, and again if the countdown ran out without a result
+function F.tradeAccept(t, quiet)
+    if not t.accepted and os.clock() - t.changed > quiet then
+        t.accepted = os.clock()
+        F.tradeCall(t, "Accept")
+    elseif t.accepted and t.locked and not t.result and workspace:GetServerTimeNow() > t.locked + 3
+        and os.clock() - t.accepted > 4 and (t.again or 0) < 3 then
+        t.again = (t.again or 0) + 1
+        t.accepted = os.clock()
+        F.tradeCall(t, "Accept")
+    end
+end
+
+local TRADE_WHY = {
+    NotUnlockedSpecies = "the receiver hasn't unlocked this species",
+    TradingBlocked = "this horse can't be traded",
+    ItemLimitAnimals = "the receiver's stables are full",
+    TradeLocked = "trading is locked on one of the accounts",
+    IsFavorite = "it is favorited",
+    IsPregnant = "it is pregnant",
+}
+
+-- In the receiver's Market server: hand over every waiting horse, up to 9 per trade
+function F.deliver()
+    local name = F.receiverName()
+    if not name then return end
+    F.tradeListen()
+    local function receiver()
+        for _, p in ipairs(Players:GetPlayers()) do
+            if p.Name:lower() == name then return p end
+        end
+        return nil
+    end
+    local function why(r)
+        if type(r) == "table" then r = r[1] end
+        return tostring(r)
+    end
+    local deadline, fails, sent = os.clock() + 480, 0, 0
+    State.TradeNextAt = os.time() + 600
+    setTask("Trade: waiting for " .. name)
+    local t0 = os.clock()
+    while alive() and not receiver() and os.clock() - t0 < 45 do task.wait(1) end
+    while alive() and os.clock() < deadline and fails < 5 do
+        local list = F.tradeHorses()
+        if #list == 0 then break end
+        local p = receiver()
+        if not p then
+            log("trade: " .. name .. " isn't in this server")
+            State.TradeNextAt = os.time() + 120
+            break
+        end
+        setTask(string.format("Trade: asking %s (%d horse(s))", p.Name, #list))
+        Session.Trade, Session.TradeDeclined = nil, nil
+        local okR, r = pcall(F.invoke, "RequestRemote", { Type = "Trade", Action = "Send", Target = p })
+        r = okR and r or r or "no answer"
+        if r ~= true then
+            local w = why(r)
+            log("trade request: " .. w)
+            if w == "TradeLocked" or w == "InvalidStatus" then
+                tradePost("locked", "Trade refused", string.format("**%s** can't trade with **%s**: %s.", LocalPlayer.Name, p.Name,
+                    w == "TradeLocked" and TRADE_WHY.TradeLocked or "check the receiver's trade setting in the game"))
+                State.TradeNextAt = os.time() + 3600
+                break
+            end
+            if w == "InTutorial" then pcall(F.skipMarketTutorial) end
+            -- busy with another account, cooldown (20 s after a trade), data still saving: ask again
+            task.wait(Random.new():NextNumber(5, 14))
+        else
+            local t1 = os.clock()
+            while alive() and not Session.Trade and not Session.TradeDeclined and os.clock() - t1 < 33 do task.wait(0.25) end
+            local t = Session.Trade
+            if not t then
+                task.wait(Random.new():NextNumber(4, 10))
+            elseif t.other ~= p then
+                F.tradeCall(t, "Decline")
+            else
+                setTask("Trade: adding horses for " .. p.Name)
+                local added = {}
+                for _, h in ipairs(list) do
+                    if #added >= 9 or t.result then break end
+                    local a = F.tradeCall(t, "Add", { ItemType = "Animals", Name = h.slot.Name, Amount = 1 })
+                    if a == true then
+                        table.insert(added, h)
+                    elseif not t.result then
+                        local w = why(a)
+                        State.TradeRefused[h.slot.Name] = { species = h.species, till = os.time() + 6 * 3600 }
+                        tradePost("no:" .. h.name, "Horse can't be traded",
+                            string.format("**%s**'s %s: %s.", LocalPlayer.Name, h.name, TRADE_WHY[w] or w))
+                    end
+                    task.wait(0.3)
+                end
+                if #added == 0 then
+                    F.tradeCall(t, "Decline")
+                else
+                    t.changed = os.clock()
+                    local t2 = os.clock()
+                    while alive() and not t.result and os.clock() - t2 < 90 do
+                        F.tradeAccept(t, 1.5)
+                        task.wait(0.25)
+                    end
+                    if not t.result then F.tradeCall(t, "Decline") end
+                end
+                if t.result == "ok" then
+                    task.wait(2)
+                    local folder, names = F.animals(), {}
+                    for _, h in ipairs(added) do
+                        local id = h.slot.Name
+                        if not (folder and folder:FindFirstChild(id)) then
+                            table.insert(names, h.name)
+                            State.Protected[id] = nil
+                            for _, c in ipairs(State.Caught) do
+                                if c.slot == id and c.species == h.species then c.traded = true end
+                            end
+                        end
+                    end
+                    sent = sent + #names
+                    saveState()
+                    if #names > 0 then
+                        log("traded to " .. p.Name .. ": " .. table.concat(names, ", "))
+                        webhook("Traded to " .. p.Name, string.format("**%s** gave **%s**: %s.", LocalPlayer.Name, p.Name,
+                            table.concat(names, ", ")), 0x34D399, nil, true)
+                    else
+                        fails = fails + 1
+                        log("trade: the game said it worked, but the horses are still here")
+                    end
+                else
+                    fails = fails + 1
+                    log("trade failed: " .. tostring(t.why or "no answer in 90 s"))
+                    if t.why == "ItemLimitAnimals" then
+                        tradePost("full", "Trade receiver is full", string.format("**%s**'s stables have no room for more horses.", p.Name))
+                        State.TradeNextAt = os.time() + 3600
+                        break
+                    end
+                end
+                Session.Trade = nil
+                if #F.tradeHorses() > 0 then task.wait(21) end
+            end
+        end
+    end
+    if sent > 0 and #F.tradeHorses() == 0 then State.TradeNextAt = 0 end
+    saveState()
+end
+
+-- The receiver: accept trade requests from our accounts and accept what they put in. It never adds anything
+function F.receiveStep()
+    F.tradeListen()
+    Status.Mode = "Trading"
+    if os.clock() - (Session.ReceiverFileAt or -1e9) > 60 then
+        Session.ReceiverFileAt = os.clock()
+        F.registerSelf()
+        if not State.MarketVisitedAt then State.MarketVisitedAt = os.time() saveState() end
+        local okC, room = pcall(function() return PW:CanGiveItem("Animals") end)
+        if okC and room ~= true then F.warnStableFull("The trade receiver has no room for more horses.") end
+    end
+    local t = Session.Trade
+    if t then
+        setTask("Trading with " .. (t.other and t.other.Name or "?"))
+        while alive() and not t.result do
+            if t.mine > 0 or os.clock() - t.at > 150 or (t.theirs <= 0 and os.clock() - t.at > 60) then
+                F.tradeCall(t, "Decline")
+                break
+            end
+            if t.theirs > 0 then F.tradeAccept(t, 2.5) end
+            task.wait(0.25)
+        end
+        if t.result == "ok" then
+            State.Received = (tonumber(State.Received) or 0) + math.max(t.theirs, 0)
+            saveState()
+            log("received", t.theirs, "horse(s) from", t.other and t.other.Name or "?")
+        else
+            log("trade ended:", t.why or "timed out")
+        end
+        Session.Trade = nil
+        return
+    end
+    local req = table.remove(Session.TradeReqs, 1)
+    if req then
+        if req.from.Parent == Players and os.clock() - req.at < 28 then
+            local n = req.from.Name
+            local ours = F.isOurAccount(n) or (F.trackerFind ~= nil and F.trackerFind(n:lower()) ~= nil)
+            log("trade request from", n, ours and "" or "(not one of our accounts: declined)")
+            local okA, r = pcall(F.invoke, "RequestRemote", { Action = ours and "Accept" or "Decline", Type = "Trade", Target = req.from })
+            if ours and not (okA and r == true) then
+                log("couldn't accept:", type(r) == "table" and r[1] or r)
+            elseif ours then
+                local t1 = os.clock()
+                while alive() and not Session.Trade and os.clock() - t1 < 8 do task.wait(0.1) end
+            end
+        end
+        return
+    end
+    setTask(string.format("In the Market, waiting for trades  (%d horses received)", tonumber(State.Received) or 0))
+    local t2 = os.clock()
+    while alive() and os.clock() - t2 < 5 and not Session.Trade and #Session.TradeReqs == 0 do task.wait(0.2) end
+end
+
+-- One post per account once its Market (trade) Realm is unlocked
+task.spawn(function()
+    task.wait(Random.new():NextNumber(10, 90)) -- many accounts start together
+    while alive() and not State.MarketAnnounced do
+        local ok, open = pcall(function() return F.marketVisited() or F.marketReady() end)
+        if ok and open then
+            local job = webhook("Trade realm unlocked", string.format("**%s** has the Market Realm unlocked.", LocalPlayer.Name),
+                0x34D399, nil, true)
+            if not job then return end -- webhook off
+            local t0 = os.clock()
+            while not job.done and os.clock() - t0 < 30 do task.wait(0.5) end
+            local code = job.ok and type(job.res) == "table" and tonumber(job.res.StatusCode) or 0
+            if code >= 200 and code < 300 then
+                State.MarketAnnounced = true
+                saveState()
+                return
+            end
+            task.wait(Random.new():NextNumber(60, 240)) -- Discord limits posts per minute
+        end
+        task.wait(15)
+    end
+end)
 
 -- Main loop
 
@@ -4445,6 +4949,7 @@ do
                 lassos = lassos,
                 catches = {},
                 kicked = kicked,
+                job = (F.isReceiver() and F.inMarket()) and game.JobId or nil, -- where to bring trades
                 -- every 6 h: ask for all our accounts' names (see F.isOurAccount)
                 peers = os.time() - (tonumber(State.PeersAt) or 0) >= 6 * 3600 or nil,
             }
@@ -4505,8 +5010,31 @@ do
             State.TrackCatches = confirmed
             State.TrackAt = os.time()
             if sig then State.TrackSig = sig end
+            if body.job and answer.stored ~= false then State.TrackJob = body.job end
             saveState()
             return true
+        end
+
+        -- Ask the tracker about one of our accounts: { uid =, job = its Market server, at = } or nil
+        local found = {}
+        function F.trackerFind(name)
+            local c = found[name]
+            if c and os.clock() - c.at < 45 then return c.v end
+            local job = webSend({
+                Url = (ingest:gsub("/ingest$", "/locate")),
+                Method = "POST",
+                Headers = { ["Content-Type"] = "application/json" },
+                Body = HttpService:JSONEncode({ k = key, name = name }),
+            })
+            local t0 = os.clock()
+            while not job.done and os.clock() - t0 < 20 do task.wait(0.25) end
+            local v
+            if job.ok and type(job.res) == "table" and job.res.StatusCode == 200 then
+                local okJ, a = pcall(function() return HttpService:JSONDecode(tostring(job.res.Body)) end)
+                v = okJ and type(a) == "table" and type(a.found) == "table" and a.found or nil
+            end
+            found[name] = { v = v, at = os.clock() }
+            return v
         end
 
         -- kicks: send at once, before AutoRejoin teleports 6 s later. Failed teleports aren't kicks
@@ -4535,6 +5063,10 @@ do
                     local sig = currentSig()
                     if #State.Caught > confirmed then
                         send() -- a new catch: right away
+                    elseif F.isReceiver() and F.inMarket() and os.clock() - lastPhase >= 15
+                        and (State.TrackJob ~= game.JobId or os.time() - (tonumber(State.TrackAt) or 0) >= 480) then
+                        lastPhase = os.clock()
+                        send() -- the other accounts look up which server to come to
                     elseif sig and sig ~= State.TrackSig then
                         if sig ~= pendingSig then pendingSig, pendingSince = sig, os.clock() end
                         if os.clock() - pendingSince >= 20 and os.clock() - lastPhase >= 240 then
@@ -4568,10 +5100,21 @@ end
 if F.inMarket() then
     State.MarketVisitedAt = os.time()
     saveState()
-    setTask("Market Realm visited - going back")
-    task.wait(8)
-    pcall(F.claimAll)
-    if not Config.DryRun then
+    local trip = State.TradeTrip
+    if F.receiverName() then pcall(F.skipMarketTutorial) end
+    if F.isReceiver() then
+        pcall(F.claimAll)
+    elseif type(trip) == "table" and os.time() - (tonumber(trip.at) or 0) < 900 then
+        local okD, errD = pcall(F.deliver)
+        if not okD then log("trade error:", errD) end
+        State.TradeTrip = nil
+        saveState()
+    else
+        setTask("Market Realm visited - going back")
+        task.wait(8)
+    end
+    if not F.isReceiver() then pcall(F.claimAll) end
+    if not Config.DryRun and not F.isReceiver() then
         local ok = M.WorldTeleportClient and pcall(M.WorldTeleportClient.TeleportToRealm, "Main", "Main Realm")
         if not ok then pcall(function() TeleportService:Teleport(MAIN_PLACE, LocalPlayer) end) end
     end
@@ -4582,6 +5125,10 @@ local function loopPass()
     local ok, err = pcall(function()
         local worked = false
         local inWinter = F.inWinter()
+        if F.isReceiver() and F.inMarket() then
+            F.receiveStep()
+            return
+        end
         if game.PlaceId ~= MAIN_PLACE and not inWinter then
             Status.Mode = "Travel"
             setTask("Going back to the main realm")
@@ -4598,9 +5145,12 @@ local function loopPass()
         end
         if Status.Mode == "Starting" then Status.Mode = "Busy" end
 
+        if F.isReceiver() and F.goReceive() then return end
+
         -- a wanted rare horse comes before everything else (leaving the Christmas Realm too)
         Session.HuntWake = false
         if F.huntStep() then return end
+        if F.tradeStep() then return end
 
         if inWinter and not F.wantWinter() then
             F.leaveWinter(F.needFarm() and "farming coins and Rainbow Lassos first (main realm)"
@@ -4651,8 +5201,13 @@ local function loopPass()
             -- Lassos ready: wait in this server for a mutation spawn
             Status.Mode = F.inPrivate() and "Private" or "AFK"
             local rb = F.itemCount("RainbowLasso")
-            setTask(string.format("Waiting for a mutation spawn  (Rainbow %d, Event %d, Master %d)", rb,
-                F.eventLassoCount(), F.itemCount("MasterLasso")))
+            local note = ""
+            if Config.AutoUnlockMarket and not F.marketVisited() then
+                local okN, p = pcall(F.marketProgress)
+                note = "  - trade realm: " .. tostring(okN and p or "locked")
+            end
+            setTask(string.format("Waiting for a mutation spawn  (Rainbow %d, Event %d, Master %d)%s", rb,
+                F.eventLassoCount(), F.itemCount("MasterLasso"), note))
         end
         if not farming and tostring(HuntCfg.Mode):lower() == "hop" and not F.inPrivate()
             and os.clock() - Session.EnteredServer > (tonumber(HuntCfg.HopEveryMinutes) or 6) * 60 then
