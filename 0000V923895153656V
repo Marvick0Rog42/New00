@@ -1,4 +1,4 @@
--- eg
+-- yyh
 local PRIVATE_HELPER = [==[
 if game.GameId ~= 0 and game.GameId ~= 5422546686 then return end
 local g = (getgenv and getgenv()) or _G
@@ -673,10 +673,59 @@ do
     -- which moves you out of the server. A VirtualInputManager mouse move reaches UserInputService
     -- (VirtualUser does not); Roblox's own 20-minute idle kick is handled by LocalPlayer.Idled.
     local okVIM, VIM = pcall(function() return game:GetService("VirtualInputManager") end)
+    -- On W Service that mouse move never arrives: every private session ended after 18 minutes, sometimes in
+    -- the middle of a catch. So the helper's own "there was input" function is called too, and its script stopped
+    local afkReset, afkSaid = {}, false
+    local function findAfkReset()
+        local seen = {}
+        local function add(f)
+            if type(f) ~= "function" or seen[f] or (iscclosure and iscclosure(f)) then return end
+            local okS, src, name = pcall(debug.info, f, "sn")
+            if okS and tostring(src):find("AntiAFKClientHelper", 1, true) and name == "update" then
+                seen[f] = true
+                table.insert(afkReset, f)
+            end
+        end
+        if getgc then
+            pcall(function() for _, f in ipairs(getgc(false)) do add(f) end end)
+        end
+        if #afkReset == 0 and getconnections then
+            pcall(function()
+                local UIS = game:GetService("UserInputService")
+                for _, sig in ipairs({ UIS.InputBegan, UIS.InputChanged }) do
+                    for _, c in ipairs(getconnections(sig)) do pcall(function() add(c.Function) end) end
+                end
+            end)
+        end
+    end
+    local function holdAfk(try)
+        if try <= 5 then
+            for _ = 1, 4 do -- one look sometimes misses it
+                if #afkReset > 0 then break end
+                findAfkReset()
+                if #afkReset == 0 then task.wait(0.4) end
+            end
+        end
+        local called = false
+        for _, f in ipairs(afkReset) do
+            if pcall(f) then called = true end
+        end
+        local h
+        pcall(function() h = LocalPlayer.PlayerGui.ClientScripts:FindFirstChild("AntiAFKClientHelper") end)
+        local stopped = h ~= nil and pcall(function() h.Enabled = false end)
+        if not afkSaid and (called or try == 5) then
+            afkSaid = true
+            print("[HorseLife] the game's 18 min AFK move: " .. (called and "timer held" or "timer not found")
+                .. (stopped and ", helper stopped" or ", helper not found"))
+        end
+    end
     task.spawn(function()
+        local try = 0
         while alive() do
-            task.wait(240)
-            if okVIM and VIM then
+            task.wait(try < 5 and 20 or 60)
+            try = try + 1
+            pcall(holdAfk, try)
+            if try % 4 == 0 and okVIM and VIM then
                 pcall(function() VIM:SendMouseMoveEvent(math.random(20, 60), math.random(20, 60), game) end)
             end
         end
@@ -4338,9 +4387,16 @@ function F.wantPrivate()
     return true
 end
 
+-- Mutated horses spawn on every full 10 minutes: don't start a move just before or right after one
+function F.nearSpawn()
+    local ok, t = pcall(function() return workspace:GetServerTimeNow() end)
+    local s = (ok and t or os.time()) % 600
+    return s >= 550 or s < 45
+end
+
 -- Private -> public main realm, for a realm trip. ensurePrivate brings it back afterwards.
 function F.leavePrivate(why)
-    if not F.inPrivate() or F.rareUp() then return false end
+    if not F.inPrivate() or F.rareUp() or F.nearSpawn() then return false end
     if os.time() < (tonumber(State.LeavePrivateAt) or 0) then return false end
     State.LeavePrivateAt = os.time() + 90
     State.PrivateTriedJob = nil -- landing in a public server now is on purpose, not a bounce
@@ -4365,7 +4421,7 @@ function F.ensurePrivate()
         end
         return
     end
-    if os.time() < (tonumber(State.PrivateRetryAt) or 0) then return end
+    if os.time() < (tonumber(State.PrivateRetryAt) or 0) or F.nearSpawn() then return end
     local AFK = ReplicatedStorage:FindFirstChild("AFKEvent")
     if not (AFK and AFK:IsA("RemoteEvent")) then return end
     -- landed back in a public server soon after an attempt from another server = bounced back
@@ -5167,6 +5223,13 @@ end
 
 Session.Started = true
 Session.EnteredServer = os.clock()
+if type(State.Here) == "table" and State.Here.job ~= game.JobId and tonumber(State.Here.at) then
+    log(string.format("the last server (%s) lasted %d min", tostring(State.Here.kind), (os.time() - State.Here.at) / 60))
+end
+if type(State.Here) ~= "table" or State.Here.job ~= game.JobId then
+    State.Here = { job = game.JobId, at = os.time(), kind = F.inPrivate() and "private" or "public" }
+    saveState()
+end
 log("started", Config.DryRun and "(dry run)" or "", "place", game.PlaceId, F.inPrivate() and "private" or "public",
     F.privateByGuess and "(arrived by the AFK move, no teleport data)" or "")
 -- once per catch, not on every restart or return
