@@ -1,4 +1,4 @@
--- se
+-- edg
 local PRIVATE_HELPER = [==[
 if game.GameId ~= 0 and game.GameId ~= 5422546686 then return end
 local g = (getgenv and getgenv()) or _G
@@ -55,6 +55,7 @@ do
     if fn then pcall(fn) end
 end
 
+print("[HorseLife] script loaded, starting")
 if not game:IsLoaded() then game.Loaded:Wait() end
 
 local Players = game:GetService("Players")
@@ -168,6 +169,8 @@ local function mergeDefaults(dst, src)
 end
 
 local Config = mergeDefaults(type(GENV.Configs) == "table" and GENV.Configs or {}, DEFAULTS)
+-- started by "HorseLife Loader.lua": load from the same link again after teleports
+if Config.ScriptURL == "" and type(GENV.HorseLifeURL) == "string" then Config.ScriptURL = GENV.HorseLifeURL end
 local FarmCfg = Config.AutoFarmCoins
 local LassoCfg = Config.Lassos
 local HuntCfg = Config.Hunt
@@ -4485,6 +4488,40 @@ function F.deliver()
     saveState()
 end
 
+-- After a finished trade: the horses that are new in our stables, kept until the stat tracker has them
+function F.noteReceived(before, count, from)
+    local new, t0 = {}, os.clock()
+    repeat
+        task.wait(0.5)
+        new = {}
+        local folder = F.animals()
+        for _, s in ipairs(folder and folder:GetChildren() or {}) do
+            if not before[s.Name] then table.insert(new, s) end
+        end
+    until #new >= count or os.clock() - t0 > 8 or not alive()
+    task.wait(1) -- their details arrive a moment later
+    State.ReceivedQueue = type(State.ReceivedQueue) == "table" and State.ReceivedQueue or {}
+    local names = {}
+    for i = 1, math.max(#new, count) do
+        local e = { id = os.time() .. ":" .. (new[i] and new[i].Name or ("?" .. i)), at = os.time(), from = from }
+        pcall(function()
+            e.species = F.sval(new[i], "Species")
+            -- only the rare ones; ordinary traits (StrongMuscles...) are listed there too
+            for _, m in ipairs(F.mutationsOf(new[i])) do
+                local low = tostring(m):lower()
+                local rare = WANTED[low]
+                for _, r in ipairs(MUTATION_ROWS) do rare = rare or r:lower() == low end
+                if rare then e.mutation = m break end
+            end
+            e.event = F.isEventSpecies(e.species)
+        end)
+        table.insert(State.ReceivedQueue, e)
+        if #State.ReceivedQueue > 300 then table.remove(State.ReceivedQueue, 1) end
+        table.insert(names, (tostring(e.mutation or "") .. " " .. tostring(e.species or "unknown horse")):match("^%s*(.*)$"))
+    end
+    return table.concat(names, ", ")
+end
+
 -- The receiver: accept trade requests from our accounts and accept what they put in. It never adds anything
 function F.receiveStep()
     F.tradeListen()
@@ -4499,6 +4536,8 @@ function F.receiveStep()
     local t = Session.Trade
     if t then
         setTask("Trading with " .. (t.other and t.other.Name or "?"))
+        local before, folder = {}, F.animals()
+        for _, s in ipairs(folder and folder:GetChildren() or {}) do before[s.Name] = true end
         while alive() and not t.result do
             if t.mine > 0 or os.clock() - t.at > 150 or (t.theirs <= 0 and os.clock() - t.at > 60) then
                 F.tradeCall(t, "Decline")
@@ -4510,7 +4549,9 @@ function F.receiveStep()
         if t.result == "ok" then
             State.Received = (tonumber(State.Received) or 0) + math.max(t.theirs, 0)
             saveState()
-            log("received", t.theirs, "horse(s) from", t.other and t.other.Name or "?")
+            local okN, names = pcall(F.noteReceived, before, math.max(t.theirs, 0), t.other and t.other.Name or nil)
+            saveState()
+            log("received", t.theirs, "horse(s) from", t.other and t.other.Name or "?", "|", tostring(names))
         else
             log("trade ended:", t.why or "timed out")
         end
@@ -4694,6 +4735,10 @@ do
         end
 
         local confirmed = math.clamp(tonumber(State.TrackCatches) or 0, 0, #State.Caught)
+        local receivedRetryAt = 0
+        local function receivedWaiting()
+            return type(State.ReceivedQueue) == "table" and #State.ReceivedQueue > 0 and os.clock() >= receivedRetryAt
+        end
         local function build(kicked)
             local act = activity()
             local lassos, lassoText = lassoCounts()
@@ -4735,6 +4780,10 @@ do
                     })
                 end
             end
+            if receivedWaiting() then
+                body.received = {}
+                for i = 1, math.min(#State.ReceivedQueue, 50) do body.received[i] = State.ReceivedQueue[i] end
+            end
             return body, signature(act, lassoText), last
         end
 
@@ -4773,6 +4822,17 @@ do
                 for _, n in ipairs(answer.accounts) do peers[tostring(n):lower()] = true end
                 State.Peers = peers
                 State.PeersAt = os.time()
+            end
+            if body.received then
+                if answer.newReceived ~= nil then
+                    local done = {}
+                    for _, e in ipairs(body.received) do done[e.id] = true end
+                    for i = #State.ReceivedQueue, 1, -1 do
+                        if done[State.ReceivedQueue[i].id] then table.remove(State.ReceivedQueue, i) end
+                    end
+                else
+                    receivedRetryAt = os.clock() + 900 -- the tracker is too old to know them: keep them
+                end
             end
             confirmed = math.max(confirmed, last)
             State.TrackCatches = confirmed
@@ -4819,7 +4879,7 @@ do
             -- a random delay so many accounts starting together don't all send in the same second
             task.wait(Random.new():NextNumber(3, 20))
             local sig0 = currentSig()
-            if (sig0 and sig0 ~= State.TrackSig) or #State.Caught > confirmed
+            if (sig0 and sig0 ~= State.TrackSig) or #State.Caught > confirmed or receivedWaiting()
                 or os.time() - (tonumber(State.TrackAt) or 0) >= 900
                 or os.time() - (tonumber(State.PeersAt) or 0) >= 6 * 3600 then
                 send()
@@ -4829,8 +4889,8 @@ do
                 task.wait(5)
                 if os.clock() >= retryAt then
                     local sig = currentSig()
-                    if #State.Caught > confirmed then
-                        send() -- a new catch: right away
+                    if #State.Caught > confirmed or receivedWaiting() then
+                        send() -- a new catch or a traded horse: right away
                     elseif F.isReceiver() and F.inMarket() and os.clock() - lastPhase >= 15
                         and (State.TrackJob ~= game.JobId or os.time() - (tonumber(State.TrackAt) or 0) >= 480) then
                         lastPhase = os.clock()
