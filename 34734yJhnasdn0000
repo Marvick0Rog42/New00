@@ -1,4 +1,4 @@
--- nt
+-- se
 local PRIVATE_HELPER = [==[
 if game.GameId ~= 0 and game.GameId ~= 5422546686 then return end
 local g = (getgenv and getgenv()) or _G
@@ -4633,6 +4633,9 @@ do
         end
         local function activity()
             local t, m = tostring(Status.Task), tostring(Status.Mode)
+            local trip = State.TradeTrip
+            if check(F.inMarket) and (check(F.isReceiver)
+                or (type(trip) == "table" and os.time() - (tonumber(trip.at) or 0) < 900)) then return "trading" end
             if game.PlaceId == MARKET_PLACE or t:find("Market Realm", 1, true) or t:find("journey", 1, true)
                 or t:find("Claiming a foal", 1, true) then return "market" end
             local okT, done = pcall(F.tutorialDone)
@@ -4646,6 +4649,22 @@ do
             if m == "Starting" or starts(t, "Waiting for the game") or starts(t, "Waiting for player data")
                 or starts(t, "Starting the game client") then return "loading" end
             return "other"
+        end
+        -- Trade (Market) realm: true once unlocked (same rule as the "Trade realm unlocked" post), else the
+        -- step it is on; nil when the game's data can't be read
+        local trade, tradeAt = nil, -math.huge
+        local function tradeRealm()
+            if trade == true or os.clock() - tradeAt < 60 then return trade end
+            tradeAt = os.clock()
+            local okU, open = pcall(function() return F.marketVisited() or F.marketReady() end)
+            if not okU then return trade end
+            if open then
+                trade = true
+            else
+                local okP, p = pcall(F.marketProgress)
+                if okP and type(p) == "string" then trade = p:sub(1, 60) end
+            end
+            return trade
         end
         local function lassoCounts()
             local out, list = {}, {}
@@ -4664,7 +4683,7 @@ do
             if act == "travel" or act == "loading" then return nil end
             if act == "hunting" then act = "waiting" end -- a spawn appearing isn't news, the catch is
             return table.concat({ act, check(F.inPrivate) and "private" or "public", realm(),
-                act == "farming" and "" or lassoText }, "|")
+                act == "farming" and "" or lassoText, tradeRealm() == true and "trade" or "" }, "|")
         end
         local function currentSig()
             local ok, sig = pcall(function()
@@ -4695,6 +4714,7 @@ do
                 coins = tonumber(check(F.coins)) or 0,
                 bells = tonumber(check(F.bells)) or 0,
                 lassos = lassos,
+                trade = tradeRealm(),
                 catches = {},
                 kicked = kicked,
                 job = (F.isReceiver() and F.inMarket()) and game.JobId or nil, -- where to bring trades
